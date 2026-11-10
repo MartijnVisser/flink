@@ -88,6 +88,9 @@ final class EndpointActor {
     private final CompletableFuture<Void> terminationFuture = new CompletableFuture<>();
     private final AtomicBoolean stopped = new AtomicBoolean();
 
+    /** Tells this endpoint apart from an earlier or later one with the same name. */
+    private final long incarnation = java.util.concurrent.ThreadLocalRandom.current().nextLong();
+
     private volatile boolean stopRequested;
     @Nullable private volatile Throwable terminationFailure;
 
@@ -110,6 +113,10 @@ final class EndpointActor {
 
     RpcEndpoint getEndpoint() {
         return endpoint;
+    }
+
+    long getIncarnation() {
+        return incarnation;
     }
 
     String getAddress() {
@@ -368,16 +375,12 @@ final class EndpointActor {
                 ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
             }
         } else {
+            // fenced now, not when the delay is over: work scheduled under an old fencing token
+            // must not run under a new one
+            final Object selfMessage =
+                    envelopeSelfMessage(new RunAsync(runAsync.getRunnable(), timeToRun));
             service.schedule(
-                    () ->
-                            enqueue(
-                                    new Envelope(
-                                            envelopeSelfMessage(
-                                                    new RunAsync(
-                                                            runAsync.getRunnable(), timeToRun)),
-                                            null,
-                                            false,
-                                            null)),
+                    () -> enqueue(new Envelope(selfMessage, null, false, null)),
                     delayNanos,
                     TimeUnit.NANOSECONDS);
         }

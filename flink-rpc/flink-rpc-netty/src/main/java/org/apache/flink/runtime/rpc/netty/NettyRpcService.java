@@ -88,6 +88,9 @@ public class NettyRpcService implements RpcService {
     @Nullable private final String hostPort;
     private volatile boolean stopped;
 
+    /** Identifies this service to the services it connects to. */
+    private final String id = java.util.UUID.randomUUID().toString();
+
     NettyRpcService(
             NettyRpcConfiguration configuration,
             String componentName,
@@ -141,9 +144,31 @@ public class NettyRpcService implements RpcService {
         return dispatcher;
     }
 
+    String getId() {
+        return id;
+    }
+
     @Nullable
     EndpointActor lookup(String endpointName) {
         return endpoints.get(endpointName);
+    }
+
+    /**
+     * Resolves the name a remote gateway sends, {@code name#incarnation}. A gateway to an endpoint
+     * that has been replaced by one with the same name must not reach the new one.
+     */
+    @Nullable
+    EndpointActor lookupIncarnation(String wireName) {
+        final int separator = wireName.lastIndexOf('#');
+        if (separator < 0) {
+            return null;
+        }
+        final EndpointActor actor = endpoints.get(wireName.substring(0, separator));
+        return actor != null
+                        && Long.toHexString(actor.getIncarnation())
+                                .equals(wireName.substring(separator + 1))
+                ? actor
+                : null;
     }
 
     void unregister(EndpointActor actor) {
@@ -291,7 +316,16 @@ public class NettyRpcService implements RpcService {
             targetFuture =
                     transport
                             .handshake(url, clazz, address)
-                            .thenApply(ignored -> new RemoteTarget(this, transport, url, address));
+                            .thenApply(
+                                    incarnation ->
+                                            new RemoteTarget(
+                                                    this,
+                                                    transport,
+                                                    url,
+                                                    address,
+                                                    url.endpointName
+                                                            + '#'
+                                                            + Long.toHexString(incarnation)));
         }
 
         final CompletableFuture<C> gatewayFuture =

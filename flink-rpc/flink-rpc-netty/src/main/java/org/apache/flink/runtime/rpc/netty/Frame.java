@@ -24,12 +24,18 @@ package org.apache.flink.runtime.rpc.netty;
  */
 final class Frame {
 
+    /** Internal marker: the channel closed and everything before it has been handled. */
+    static final byte DRAINED = 0;
+
     static final byte CONNECT = 1;
     static final byte CONNECT_OK = 2;
     static final byte ASK = 3;
     static final byte TELL = 4;
     static final byte RESPONSE = 5;
     static final byte FAILURE = 6;
+
+    /** First frame of a connection; the name identifies the connecting RPC service. */
+    static final byte HELLO = 7;
 
     private static final byte[] EMPTY = new byte[0];
 
@@ -50,6 +56,6 @@ final class Frame {
     }
 
     boolean isRequest() {
-        return type == CONNECT || type == ASK || type == TELL;
+        return type == CONNECT || type == ASK || type == TELL || type == DRAINED;
     }
 }

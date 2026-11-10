@@ -61,11 +61,17 @@ public class RpcOptions {
                     .withDescription(
                             "Name of the RPC system to load. If unset, the loader with the highest priority is used.");
 
+    /** Environment variable equivalent of {@link #RPC_SYSTEM}. */
+    public static final String RPC_SYSTEM_ENV = "FLINK_RPC_SYSTEM";
+
     public static Optional<String> getRpcSystemName(Configuration config) {
         final Optional<String> configured = config.getOptional(RPC_SYSTEM);
-        return configured.isPresent()
-                ? configured
-                : Optional.ofNullable(System.getProperty(RPC_SYSTEM.key()));
+        if (configured.isPresent()) {
+            return configured;
+        }
+        final String property = System.getProperty(RPC_SYSTEM.key());
+        // the environment reaches the processes that tests fork, a system property does not
+        return Optional.ofNullable(property != null ? property : System.getenv(RPC_SYSTEM_ENV));
     }
 
     public static boolean isForceRpcInvocationSerializationEnabled(Configuration config) {

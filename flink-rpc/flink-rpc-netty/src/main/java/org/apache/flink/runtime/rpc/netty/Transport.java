@@ -80,6 +80,14 @@ final class Transport {
     private final EventLoopGroup eventLoopGroup;
     private final ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
+
+    /**
+     * Per connecting service, the point at which the requests of its latest connection have all
+     * been handled. A new connection of that service waits for it, so that a reconnect cannot
+     * overtake requests that arrived on the old connection.
+     */
+    private final Map<String, CompletableFuture<Void>> peers = new ConcurrentHashMap<>();
+
     private final Bootstrap bootstrap;
     @Nullable private final SslContext clientSslContext;
     @Nullable private final SslContext serverSslContext;
@@ -208,6 +216,7 @@ final class Transport {
                                             })
                                     .connect(url.host, url.port);
                     connection.setChannelFuture(channelFuture);
+                    connection.send(new Frame(Frame.HELLO, 0L, service.getId(), new byte[0]), null);
                     channelFuture.addListener(
                             connected -> {
                                 if (!connected.isSuccess()) {
@@ -224,7 +233,7 @@ final class Transport {
     }
 
     /** Asks the remote service whether it has the endpoint and whether it supports the gateway. */
-    CompletableFuture<Void> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
+    CompletableFuture<Long> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeInt(NettyRpcService.VERSION);
@@ -236,7 +245,7 @@ final class Transport {
                 connection(url).request(Frame.CONNECT, url.endpointName, bytes.toByteArray());
         service.timeoutAfter(response, configuration.askTimeout, address);
         return response.handle(
-                (ignored, failure) -> {
+                (incarnation, failure) -> {
                     if (failure instanceof HandshakeException) {
                         throw new java.util.concurrent.CompletionException(failure);
                     } else if (failure != null) {
@@ -247,7 +256,7 @@ final class Transport {
                                                 address),
                                         failure));
                     }
-                    return null;
+                    return java.nio.ByteBuffer.wrap((byte[]) incarnation).getLong();
                 });
     }
 
@@ -283,6 +292,10 @@ final class Transport {
 
         private final AtomicLong inboundBytes = new AtomicLong();
         private Mailbox<Frame> requests;
+        private final CompletableFuture<Void> drained = new CompletableFuture<>();
+        private volatile CompletableFuture<Void> previousConnectionDrained =
+                CompletableFuture.completedFuture(null);
+        @Nullable private volatile String peerId;
         private volatile Channel channel;
 
         private ChannelHandler(@Nullable Connection connection) {
@@ -294,17 +307,30 @@ final class Transport {
             channel = ctx.channel();
             // one mailbox per channel keeps the order of requests while they are deserialized
             // off the I/O thread
-            requests = new Mailbox<>(service.getDispatcher(), this::handleRequest, frame -> {});
+            requests =
+                    new Mailbox<>(
+                            runnable ->
+                                    previousConnectionDrained.whenComplete(
+                                            (ignored, failure) -> service.runDetached(runnable)),
+                            this::handleRequest,
+                            frame -> {});
         }
 
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, Frame frame) {
-            if (frame.isRequest()) {
+            if (frame.type == Frame.HELLO) {
+                peerId = frame.name;
+                final CompletableFuture<Void> previous = peers.put(frame.name, drained);
+                if (previous != null) {
+                    previousConnectionDrained = previous;
+                }
+            } else if (frame.isRequest()) {
                 if (inboundBytes.addAndGet(frame.payload.length)
                         > configuration.inboundHighWaterMark) {
                     // stop reading until the endpoints have caught up; the sender's TCP window
-                    // fills and its outbound limit turns that into an error at the caller
+                    // fills and its outbound limit takes over
                     channel.config().setAutoRead(false);
+                    resumeReadingIfCaughtUp();
                 }
                 requests.offer(frame);
             } else if (connection != null) {
@@ -314,7 +340,9 @@ final class Transport {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
-            requests.close();
+            // requests that arrived before the close are still handled
+            requests.offer(Frame.empty(Frame.DRAINED, 0L));
+            service.schedule(() -> drained.complete(null), 30, TimeUnit.SECONDS);
             if (connection != null) {
                 connections.remove(connection.getRemoteHostPort(), connection);
                 connection.close(null);
@@ -335,6 +363,14 @@ final class Transport {
         private void release(int size) {
             if (inboundBytes.addAndGet(-size) <= configuration.inboundHighWaterMark / 2
                     && !channel.config().isAutoRead()) {
+                channel.eventLoop().execute(this::resumeReadingIfCaughtUp);
+            }
+        }
+
+        /** Runs in the I/O thread, like the pause, so the two cannot interleave. */
+        private void resumeReadingIfCaughtUp() {
+            if (inboundBytes.get() <= configuration.inboundHighWaterMark / 2
+                    && !channel.config().isAutoRead()) {
                 channel.config().setAutoRead(true);
             }
         }
@@ -348,7 +384,7 @@ final class Transport {
                 } else if (frame.type == Frame.RESPONSE) {
                     connection.complete(frame.id, new SerializedResult(frame.payload), null);
                 } else {
-                    connection.complete(frame.id, null, null);
+                    connection.complete(frame.id, frame.payload, null);
                 }
             } catch (Throwable t) {
                 connection.complete(
@@ -358,6 +394,14 @@ final class Transport {
 
         private void handleRequest(Frame frame) {
             final int size = frame.payload.length;
+            if (frame.type == Frame.DRAINED) {
+                drained.complete(null);
+                if (peerId != null) {
+                    peers.remove(peerId, drained);
+                }
+                requests.close();
+                return;
+            }
             try {
                 if (frame.type == Frame.CONNECT) {
                     handleConnect(frame);
@@ -366,7 +410,7 @@ final class Transport {
                 }
                 final Envelope.Responder responder =
                         frame.type == Frame.ASK ? responder(frame.id) : null;
-                final EndpointActor actor = service.lookup(frame.name);
+                final EndpointActor actor = service.lookupIncarnation(frame.name);
                 if (actor == null) {
                     if (responder != null) {
                         responder.failure(
@@ -430,7 +474,14 @@ final class Transport {
                                         "The rpc endpoint does not support the gateway %s.",
                                         gatewayName.substring(gatewayName.lastIndexOf('.') + 1))));
             } else {
-                channel.writeAndFlush(Frame.empty(Frame.CONNECT_OK, frame.id));
+                channel.writeAndFlush(
+                        new Frame(
+                                Frame.CONNECT_OK,
+                                frame.id,
+                                "",
+                                java.nio.ByteBuffer.allocate(Long.BYTES)
+                                        .putLong(actor.getIncarnation())
+                                        .array()));
             }
         }
 

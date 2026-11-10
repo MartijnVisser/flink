@@ -30,12 +30,22 @@ import java.util.concurrent.CompletableFuture;
 /** Target for an endpoint of another RPC service; messages are serialized by the caller. */
 final class RemoteTarget implements RpcTarget {
 
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(RemoteTarget.class);
+
     private final NettyRpcService service;
     private final Transport transport;
     private final NettyRpcUrl url;
     private final String address;
+    private final String wireName;
 
-    RemoteTarget(NettyRpcService service, Transport transport, NettyRpcUrl url, String address) {
+    RemoteTarget(
+            NettyRpcService service,
+            Transport transport,
+            NettyRpcUrl url,
+            String address,
+            String wireName) {
+        this.wireName = wireName;
         this.service = service;
         this.transport = transport;
         this.url = url;
@@ -50,16 +60,23 @@ final class RemoteTarget implements RpcTarget {
     @Override
     public void tell(Object message) {
         final byte[] payload;
-        final Connection connection;
         try {
             payload = serialize(message);
-            connection = transport.connection(url);
-            checkOutboundLimit(connection, payload.length);
         } catch (RpcException e) {
-            // a fire-and-forget call has no future to fail, so the caller gets the error directly
+            // the caller's own argument is at fault, and a fire-and-forget call has no future to
+            // fail, so the caller gets the error directly
             throw new RpcRuntimeException(e.getMessage(), e);
         }
-        connection.send(new Frame(Frame.TELL, 0L, url.endpointName, payload), null);
+        final Connection connection = transport.connection(url);
+        try {
+            checkOutboundLimit(connection, payload.length);
+        } catch (RpcException e) {
+            // delivery of fire-and-forget calls is at most once; the state of the connection is
+            // not the caller's error
+            LOG.error("Dropping {} sent to {}.", message, address, e);
+            return;
+        }
+        connection.send(new Frame(Frame.TELL, 0L, wireName, payload), null);
     }
 
     @Override
@@ -73,8 +90,7 @@ final class RemoteTarget implements RpcTarget {
         } catch (RpcException e) {
             return FutureUtils.completedExceptionally(e);
         }
-        final CompletableFuture<Object> response =
-                connection.request(Frame.ASK, url.endpointName, payload);
+        final CompletableFuture<Object> response = connection.request(Frame.ASK, wireName, payload);
         service.timeoutAfter(response, timeout, address);
         return response;
     }
