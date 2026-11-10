@@ -34,10 +34,13 @@ import org.apache.flink.util.FlinkRuntimeException;
 import org.apache.flink.util.SerializedValue;
 import org.apache.flink.util.concurrent.FutureUtils;
 
+import org.slf4j.MDC;
+
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.time.Duration;
@@ -1291,6 +1294,371 @@ public final class ContractTestEndpoints {
 
         public CompletableFuture<ClassLoader> getVoidOperationClassLoader() {
             return voidOperationClassLoader;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  Failure modes
+    // ------------------------------------------------------------------------
+
+    /** Gateway of an endpoint whose main thread the test can block. */
+    public interface BlockingGateway extends RpcGateway {
+        CompletableFuture<Void> block(@RpcTimeout Duration timeout);
+
+        CompletableFuture<Integer> numbered(int number, @RpcTimeout Duration timeout);
+
+        void tellNumbered(int number, byte[] payload);
+    }
+
+    /** Endpoint whose main thread the test can block; records the calls it executes. */
+    public static class BlockingEndpoint extends TestEndpoint implements BlockingGateway {
+
+        private final CountDownLatch entered = new CountDownLatch(1);
+
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private final List<Integer> executed = new ArrayList<>();
+
+        public BlockingEndpoint(RpcService rpcService) {
+            super(rpcService);
+        }
+
+        @Override
+        public CompletableFuture<Void> block(Duration timeout) {
+            entered.countDown();
+            try {
+                // bounded so that a failed test does not block the service forever
+                release.await(60L, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Integer> numbered(int number, Duration timeout) {
+            synchronized (executed) {
+                executed.add(number);
+            }
+            return CompletableFuture.completedFuture(number);
+        }
+
+        @Override
+        public void tellNumbered(int number, byte[] payload) {
+            synchronized (executed) {
+                executed.add(number);
+            }
+        }
+
+        public CountDownLatch getEntered() {
+            return entered;
+        }
+
+        public void release() {
+            release.countDown();
+        }
+
+        public List<Integer> getExecuted() {
+            synchronized (executed) {
+                return new ArrayList<>(executed);
+            }
+        }
+    }
+
+    /** Gateway whose responses the test completes later, or never. */
+    public interface DeferredGateway extends RpcGateway {
+        CompletableFuture<Integer> echoLater(int value, @RpcTimeout Duration timeout);
+
+        CompletableFuture<Integer> never(@RpcTimeout Duration timeout);
+    }
+
+    /** Endpoint whose responses the test completes later, or never. */
+    public static class DeferredEndpoint extends TestEndpoint implements DeferredGateway {
+
+        private final Map<Integer, CompletableFuture<Integer>> responses = new HashMap<>();
+
+        private final CountDownLatch expectedCalls;
+
+        private final AtomicInteger neverCalls = new AtomicInteger();
+
+        public DeferredEndpoint(RpcService rpcService, int expectedCalls) {
+            super(rpcService);
+            this.expectedCalls = new CountDownLatch(expectedCalls);
+        }
+
+        @Override
+        public CompletableFuture<Integer> echoLater(int value, Duration timeout) {
+            final CompletableFuture<Integer> response = new CompletableFuture<>();
+            synchronized (responses) {
+                responses.put(value, response);
+            }
+            expectedCalls.countDown();
+            return response;
+        }
+
+        @Override
+        public CompletableFuture<Integer> never(Duration timeout) {
+            neverCalls.incrementAndGet();
+            return new CompletableFuture<>();
+        }
+
+        public CountDownLatch getExpectedCalls() {
+            return expectedCalls;
+        }
+
+        public void complete(int value) {
+            final CompletableFuture<Integer> response;
+            synchronized (responses) {
+                response = responses.get(value);
+            }
+            response.complete(value);
+        }
+
+        public int getNeverCalls() {
+            return neverCalls.get();
+        }
+    }
+
+    /** Gateway receiving a notification. */
+    public interface NotifyGateway extends RpcGateway {
+        void notifyAfterReply(int round);
+    }
+
+    /** Endpoint forwarding the notifications it receives to the test. */
+    public static class NotifyEndpoint extends TestEndpoint implements NotifyGateway {
+
+        private final Consumer<Integer> listener;
+
+        public NotifyEndpoint(RpcService rpcService, Consumer<Integer> listener) {
+            super(rpcService);
+            this.listener = listener;
+        }
+
+        @Override
+        public void notifyAfterReply(int round) {
+            listener.accept(round);
+        }
+    }
+
+    /** Gateway which replies and then notifies the caller. */
+    public interface ReplyThenNotifyGateway extends RpcGateway {
+        CompletableFuture<Integer> replyThenNotify(int round);
+    }
+
+    /** Endpoint which replies to a call and sends a notification after the reply. */
+    public static class ReplyThenNotifyEndpoint extends TestEndpoint
+            implements ReplyThenNotifyGateway {
+
+        private volatile NotifyGateway callback;
+
+        public ReplyThenNotifyEndpoint(RpcService rpcService) {
+            super(rpcService);
+        }
+
+        public void setCallback(NotifyGateway callback) {
+            this.callback = callback;
+        }
+
+        @Override
+        public CompletableFuture<Integer> replyThenNotify(int round) {
+            // runs in a later turn of the main thread, after the reply of this call was sent
+            getMainThreadExecutor().execute(() -> callback.notifyAfterReply(round));
+            return CompletableFuture.completedFuture(round);
+        }
+    }
+
+    /** Gateway whose void method throws. */
+    public interface ThrowingGateway extends RpcGateway {
+        void throwInVoidMethod();
+
+        CompletableFuture<Integer> ping();
+    }
+
+    /** Endpoint whose void method throws. */
+    public static class ThrowingEndpoint extends TestEndpoint implements ThrowingGateway {
+
+        public ThrowingEndpoint(RpcService rpcService) {
+            super(rpcService);
+        }
+
+        @Override
+        public void throwInVoidMethod() {
+            throw new ContractTestRuntimeException("thrown by a void RPC method");
+        }
+
+        @Override
+        public CompletableFuture<Integer> ping() {
+            return CompletableFuture.completedFuture(1);
+        }
+    }
+
+    /** Gateway whose handlers close the endpoint or its service. */
+    public interface ClosingGateway extends RpcGateway {
+        CompletableFuture<Void> closeEndpointFromHandler();
+
+        CompletableFuture<Void> closeServiceFromHandler();
+    }
+
+    /** Endpoint whose handlers close the endpoint or its service. */
+    public static class ClosingEndpoint extends TestEndpoint implements ClosingGateway {
+
+        public ClosingEndpoint(RpcService rpcService) {
+            super(rpcService);
+        }
+
+        @Override
+        public CompletableFuture<Void> closeEndpointFromHandler() {
+            closeAsync();
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Void> closeServiceFromHandler() {
+            getRpcService().closeAsync();
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /** Gateway reporting the logging context of the thread which runs the RPC. */
+    public interface MdcGateway extends RpcGateway {
+        CompletableFuture<String> jobIdInRpc();
+    }
+
+    /** Endpoint reporting the logging context its code runs with. */
+    public static class MdcEndpoint extends RpcEndpoint implements MdcGateway {
+
+        private static final String KEY = "flink-job-id";
+
+        private final CompletableFuture<String> jobIdInOnStart = new CompletableFuture<>();
+        private final CompletableFuture<String> jobIdInOnStop = new CompletableFuture<>();
+
+        public MdcEndpoint(RpcService rpcService, Map<String, String> loggingContext) {
+            super(rpcService, UUID.randomUUID().toString(), loggingContext);
+        }
+
+        @Override
+        protected void onStart() {
+            jobIdInOnStart.complete(String.valueOf(MDC.get(KEY)));
+        }
+
+        @Override
+        protected CompletableFuture<Void> onStop() {
+            jobIdInOnStop.complete(String.valueOf(MDC.get(KEY)));
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<String> jobIdInRpc() {
+            return CompletableFuture.completedFuture(String.valueOf(MDC.get(KEY)));
+        }
+
+        public CompletableFuture<String> jobIdInRunAsync() {
+            final CompletableFuture<String> jobId = new CompletableFuture<>();
+            runAsync(() -> jobId.complete(String.valueOf(MDC.get(KEY))));
+            return jobId;
+        }
+
+        public CompletableFuture<String> jobIdInCallAsync() {
+            return callAsync(() -> String.valueOf(MDC.get(KEY)), Duration.ofSeconds(10L));
+        }
+
+        public CompletableFuture<String> getJobIdInOnStart() {
+            return jobIdInOnStart;
+        }
+
+        public CompletableFuture<String> getJobIdInOnStop() {
+            return jobIdInOnStop;
+        }
+    }
+
+    /** Stands for an argument whose class the receiver does not have. */
+    public static class UnknownClassArgument implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        public static final String MISSING_CLASS = "org.example.MissingArgumentClass";
+
+        private void readObject(ObjectInputStream in) throws ClassNotFoundException, IOException {
+            throw new ClassNotFoundException(MISSING_CLASS);
+        }
+    }
+
+    /** Stands for a failure cause whose class the caller does not have. */
+    public static class UnknownClassException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        public static final String MISSING_CLASS = "org.example.MissingExceptionClass";
+
+        public UnknownClassException() {
+            super("failure of a class the caller does not have");
+        }
+
+        private void readObject(ObjectInputStream in) throws ClassNotFoundException, IOException {
+            throw new ClassNotFoundException(MISSING_CLASS);
+        }
+    }
+
+    /** Argument whose serialization blocks until the test releases it. */
+    public static class SlowArgument implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        public static volatile CountDownLatch serializationStarted = new CountDownLatch(1);
+
+        public static volatile CountDownLatch releaseSerialization = new CountDownLatch(1);
+
+        public static void reset() {
+            serializationStarted = new CountDownLatch(1);
+            releaseSerialization = new CountDownLatch(1);
+        }
+
+        private void writeObject(ObjectOutputStream out) throws IOException {
+            serializationStarted.countDown();
+            try {
+                // bounded so that a failed test does not block the RPC system forever
+                releaseSerialization.await(20L, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            out.defaultWriteObject();
+        }
+    }
+
+    /** Gateway for arguments and failures which cannot be transferred. */
+    public interface UntransferableGateway extends RpcGateway {
+        CompletableFuture<Void> accept(Object object, @RpcTimeout Duration timeout);
+
+        CompletableFuture<Integer> failWithUnknownClass(@RpcTimeout Duration timeout);
+
+        CompletableFuture<Integer> ping();
+    }
+
+    /** Endpoint for arguments and failures which cannot be transferred. */
+    public static class UntransferableEndpoint extends TestEndpoint
+            implements UntransferableGateway {
+
+        private final AtomicInteger accepted = new AtomicInteger();
+
+        public UntransferableEndpoint(RpcService rpcService) {
+            super(rpcService);
+        }
+
+        @Override
+        public CompletableFuture<Void> accept(Object object, Duration timeout) {
+            accepted.incrementAndGet();
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Integer> failWithUnknownClass(Duration timeout) {
+            throw new UnknownClassException();
+        }
+
+        @Override
+        public CompletableFuture<Integer> ping() {
+            return CompletableFuture.completedFuture(1);
+        }
+
+        public int getAccepted() {
+            return accepted.get();
         }
     }
 

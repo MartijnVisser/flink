@@ -49,6 +49,12 @@ public final class SslTestUtils {
      */
     public static Path generateInternalKeystore(Path directory, String name)
             throws IOException, InterruptedException {
+        return generateInternalKeystore(directory, name, STORE_PASSWORD);
+    }
+
+    /** Generates a keystore like {@link #generateInternalKeystore(Path, String)}. */
+    public static Path generateInternalKeystore(Path directory, String name, String password)
+            throws IOException, InterruptedException {
         final Path keystore = directory.resolve(name);
         final Path keytoolOutput = directory.resolve(name + ".keytool.log");
         final List<String> command =
@@ -62,7 +68,7 @@ public final class SslTestUtils {
                         "-dname",
                         "CN=flink.internal",
                         "-storepass",
-                        STORE_PASSWORD,
+                        password,
                         "-keyalg",
                         "RSA",
                         "-keysize",

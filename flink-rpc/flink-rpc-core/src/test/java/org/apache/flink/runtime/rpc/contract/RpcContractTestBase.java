@@ -239,6 +239,12 @@ abstract class RpcContractTestBase {
         return fail("The future completed normally but was expected to fail.");
     }
 
+    /** Closes a service which a test no longer needs, so that long tests do not pile them up. */
+    void closeAndForget(RpcService service) throws Exception {
+        closeService(service);
+        services.remove(service);
+    }
+
     static void closeService(RpcService service) throws Exception {
         service.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }

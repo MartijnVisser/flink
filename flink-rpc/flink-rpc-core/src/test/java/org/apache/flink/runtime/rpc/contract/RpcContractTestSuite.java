@@ -140,7 +140,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * <p>Tests that measure an outcome print a line starting with {@value
  * RpcContractTestBase#RECORD_PREFIX}.
  */
-public abstract class RpcContractTestSuite extends RpcContractTestBase {
+public abstract class RpcContractTestSuite extends RpcContractFailureModeTests {
 
     // ------------------------------------------------------------------------
     //  Invocation over every topology
@@ -174,6 +174,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(gateway.getHostname()).isEqualTo(endpoint.getHostname());
         }
 
+        // M-19: null and SerializedValue results
         // ported from PekkoRpcActorTest#canRespondWithNullValueLocally and
         // RemotePekkoRpcActorTest#canRespondWithNullValueRemotely
         @Topology.All
@@ -247,6 +248,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isEqualTo(new SerializablePayload(7));
         }
 
+        // M-69: Exceptions of the callee reach the caller as thrown
         // ported from PekkoRpcActorTest#testExceptionPropagation; additionally pins that the
         // caller sees the original exception type over every topology
         @Topology.All
@@ -381,6 +383,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(gateway.echo(echoed))).isSameAs(echoed);
         }
 
+        // M-20: Local calls pass references: the force-serialization switch
         // contract: with forced serialization the arguments of local calls are serialized, so
         // the endpoint receives copies
         @Topology.SameService
@@ -543,6 +546,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(gateway.echo(5))).isEqualTo(5);
         }
 
+        // M-16: A response that cannot be deserialized
         // ported from PekkoRpcActorTest#testResultFutureFailsOnDeserializationError
         @Topology.TwoServices
         void resultFutureFailsWithRpcExceptionOnDeserializationError(Topology topology)
@@ -558,6 +562,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(gateway.healthy())).isEqualTo(1);
         }
 
+        // M-21: A result that is not serializable
         // contract: a result which cannot be serialized fails the call with an RpcException
         // instead of a timeout
         @Topology.TwoServices
@@ -647,6 +652,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             }
         }
 
+        // M-01: Per-pair FIFO across message kinds
         // contract: fire-and-forget calls and calls with a result from one thread keep their
         // relative order
         @Topology.All
@@ -786,6 +792,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                             .someConcurrencyCriticalFunction());
         }
 
+        // M-06: onStart runs in the main thread before any message
         // ported from PekkoRpcActorTest#testOnStopExecutedByMainThread; onStart is new
         @Test
         void onStartAndOnStopRunInMainThread() throws Exception {
@@ -892,6 +899,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .hasMessage("callable failed");
         }
 
+        // M-08: Main-thread scheduling: unit, early firing, cancel, discard on stop
         // ported from PekkoRpcActorTest#testScheduling
         @Test
         void mainThreadExecutorHonoursDelay() throws Exception {
@@ -966,6 +974,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(guard.getViolation()).isNull();
         }
 
+        // M-07: Single-threaded execution and validateRunsInMainThread
         // contract: under load from several threads, RPC methods, runAsync, callAsync and
         // scheduleRunAsync of one endpoint all run in the main thread and never concurrently
         @ParameterizedTest
@@ -1098,6 +1107,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
     @Nested
     class Fencing {
 
+        // M-36: Fencing rejects a wrong or unset token without executing the call
         // ported from FencedRpcEndpointTest#testFencing
         @Topology.All
         void callWithWrongFencingTokenIsRejected(Topology topology) throws Exception {
@@ -1265,6 +1275,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(gateway.foobar())).isEqualTo(1337);
         }
 
+        // M-05: Messages that arrive before the endpoint has started
         // contract: a gateway can be connected to an endpoint which is not started; its calls
         // fail with an EndpointNotStartedException until the endpoint is started
         @Topology.All
@@ -1302,6 +1313,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(endpoint.getReceived()).isEmpty();
         }
 
+        // M-25: Calls to a stopped endpoint or a gone service fail fast
         // ported from PekkoRpcServiceTest#failsRpcResultImmediatelyIfEndpointIsStopped and
         // RemotePekkoRpcActorTest#failsRpcResultImmediatelyIfEndpointIsStopped
         @Topology.All
@@ -1392,6 +1404,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .satisfies(FlinkAssertions.anyCauseMatches(ContractTestRuntimeException.class));
         }
 
+        // M-42: Stop sequence: onStop once, in the main thread, after the last handler
         // ported from PekkoRpcActorTest#testActorTerminationWithAsynchronousOnStopAction
         @Test
         void terminationFutureCompletesAfterOnStopFuture() throws Exception {
@@ -1419,6 +1432,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             await(endpoint.closeAsync());
         }
 
+        // M-43: What an endpoint handles while it terminates, and nothing after
         // ported from PekkoRpcActorTest#testOnStopFutureCompletionDirectlyTerminatesRpcActor
         @Test
         void completedOnStopFutureStopsProcessingOfFurtherCalls() throws Exception {
@@ -1464,6 +1478,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isTrue();
         }
 
+        // M-71: Failure of onStart is swallowed
         // ported from PekkoRpcActorTest#testOnStartFails
         @Test
         void failureInOnStartFailsTerminationFuture() throws Exception {
@@ -1498,6 +1513,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(endpoint.getNumOnStopCalls()).isEqualTo(1);
         }
 
+        // M-45: Endpoint names: reuse after termination, collisions, illegal characters
         // ported from PekkoRpcActorTest#canReuseEndpointNameAfterTermination
         @Topology.SameService
         void endpointNameCanBeReusedAfterTermination(Topology topology) throws Exception {
@@ -1905,6 +1921,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isBetween(callTimeout.multipliedBy(9).dividedBy(10), callTimeout.plus(SLACK));
         }
 
+        // M-12: Per-call timeout (@RpcTimeout), also for local calls and infinite timeouts
         // contract: the timeout parameter of a call overrides a shorter configured ask timeout
         @Topology.LocalAndRemote
         void timeoutParameterExtendsDefaultTimeout(Topology topology) throws Exception {
@@ -1925,6 +1942,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(result)).isEqualTo(7);
         }
 
+        // M-13: A timeout does not say which call, which option, or whether the callee was busy
         // ported from TimeoutCallStackTest#testTimeoutExceptionWithTime and
         // #testTimeoutExceptionWithDuration
         @Topology.LocalAndRemote
@@ -1941,6 +1959,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .satisfies(message -> assertThat(message).contains("pending"));
         }
 
+        // M-10: Caller-side timeout neither cancels the call nor says it was not delivered
         // contract: a response which arrives after the timeout is dropped; the call stays failed
         // and the endpoint and the gateway stay usable
         @Topology.LocalAndRemote
@@ -2004,6 +2023,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isEqualTo(SMALL_FRAME_SIZE);
         }
 
+        // M-15: Oversized response
         // ported from PekkoRpcActorOversizedResponseMessageTest#testOverSizedResponseMsgAsync
         @Test
         void oversizedAsyncResponseFailsWithRpcException() throws Exception {
@@ -2077,6 +2097,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isEqualTo(payload.length);
         }
 
+        // M-14: Oversized or non-serializable request
         // contract: a request larger than the frame size fails that call with an explicit error
         // within one second, not with a timeout; MessageSerializationTest
         // #testMaximumFramesizeRemoteMessageTransfer expects a TimeoutException instead
@@ -2164,6 +2185,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .isInstanceOf(RpcConnectionException.class);
         }
 
+        // M-26: Connect failure, timeout and cancellation must be distinguishable
         // contract: connecting to an address at which no endpoint runs on a live service fails
         // with an RpcConnectionException
         @Topology.All
@@ -2211,6 +2233,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(elapsed).isLessThan(askTimeout.plus(SLACK));
         }
 
+        // M-57: The advertised address must be usable by peers; unresolvable hosts
         // ported from RpcConnectionTest#testConnectFailure
         @Test
         void connectToUnresolvableHostFailsWithoutWaitingForTimeout() throws Exception {
@@ -2232,6 +2255,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
                     .hasMessageContaining(invalidAddress);
         }
 
+        // M-28: Handshake on connect: protocol version and gateway type
         // ported from PekkoRpcActorHandshakeTest#testWrongGatewayEndpointConnection
         @Topology.All
         void connectWithWrongGatewayTypeFailsWithHandshakeException(Topology topology)
@@ -2265,6 +2289,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(gateway.getAddress()).isEqualTo(running.getAddress());
         }
 
+        // M-27: Reconnect to the same address after a disconnect or peer restart
         // contract: after the peer was replaced by a new service on the same address with an
         // endpoint of the same name, a new connect succeeds and its first call succeeds
         @Test
@@ -2286,6 +2311,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(await(gateway.foobar())).isEqualTo(2);
         }
 
+        // M-38: A gateway to a terminated endpoint must not reach its successor of the same name
         // contract (pins the current behaviour): a gateway obtained before the peer was replaced
         // does not reach the new endpoint; its calls fail with a RecipientUnreachableException
         @Test
@@ -2320,6 +2346,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(failure).isInstanceOf(RecipientUnreachableException.class);
         }
 
+        // M-23: Gated address: sends dropped and reconnects suppressed after a failed connect
         // contract: a failed connect is not remembered; once a service listens on the address the
         // next connect succeeds
         @Test
@@ -2410,6 +2437,8 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
 
         @TempDir Path temporaryFolder;
 
+        // M-61: Internal SSL: mutual authentication, pinning, store types, no host name
+        //   verification
         // ported from RpcSSLAuthITCase#testConnectFailure, which creates its services with the
         // local service builder and therefore never opens an SSL connection
         @Test
@@ -2479,6 +2508,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
     @Nested
     class Addressing {
 
+        // M-56: Bind address of a second RpcService; a local-only service opens no socket
         // contract: a service which is only reachable locally has no address and no port
         @Test
         void localServiceHasNoAddressAndPort() throws Exception {
@@ -2544,6 +2574,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertThat(endpoint.getHostname()).isEqualTo(service.getAddress());
         }
 
+        // M-55: IPv6 addresses
         // contract: host and port survive the round trip through an RPC URL, including IPv6
         // literals
         @ParameterizedTest
@@ -2859,6 +2890,7 @@ public abstract class RpcContractTestSuite extends RpcContractTestBase {
             assertIsFlinkOrTestClassLoader(await(contextClassLoader));
         }
 
+        // M-18: Wrong class loader for (de)serialization and callbacks
         // ported from ContextClassLoadingSettingTest
         // #testRpcInvocationHandler_ContextClassLoaderUsedForDeserialization
         @Test
