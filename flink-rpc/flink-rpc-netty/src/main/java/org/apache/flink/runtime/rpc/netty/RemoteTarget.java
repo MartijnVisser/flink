@@ -38,6 +38,10 @@ final class RemoteTarget implements RpcTarget {
     private final NettyRpcUrl url;
     private final String address;
     private final String wireName;
+    private final java.util.concurrent.atomic.AtomicLong droppedTells =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastDropLogNanos =
+            new java.util.concurrent.atomic.AtomicLong(System.nanoTime() - 2_000_000_000L);
 
     RemoteTarget(
             NettyRpcService service,
@@ -73,7 +77,17 @@ final class RemoteTarget implements RpcTarget {
         } catch (RpcException e) {
             // delivery of fire-and-forget calls is at most once; the state of the connection is
             // not the caller's error
-            LOG.error("Dropping {} sent to {}.", message, address, e);
+            final long dropped = droppedTells.incrementAndGet();
+            final long now = System.nanoTime();
+            final long last = lastDropLogNanos.get();
+            if (now - last > 1_000_000_000L && lastDropLogNanos.compareAndSet(last, now)) {
+                LOG.error(
+                        "Dropping {} sent to {} ({} calls dropped so far).",
+                        message,
+                        address,
+                        dropped,
+                        e);
+            }
             return;
         }
         connection.send(new Frame(Frame.TELL, 0L, wireName, payload), null);
