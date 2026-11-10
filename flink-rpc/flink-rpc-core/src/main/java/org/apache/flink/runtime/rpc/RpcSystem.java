@@ -18,15 +18,18 @@
 package org.apache.flink.runtime.rpc;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.runtime.rpc.exceptions.RpcLoaderException;
 import org.apache.flink.util.ExceptionUtils;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Iterator;
-import java.util.PriorityQueue;
+import java.util.List;
+import java.util.Optional;
 import java.util.ServiceLoader;
+import java.util.stream.Collectors;
 
 /**
  * This interface serves as a factory interface for RPC services, with some additional utilities
@@ -93,17 +96,30 @@ public interface RpcSystem extends RpcSystemUtils, AutoCloseable {
      * @return loaded RpcSystem
      */
     static RpcSystem load(Configuration config) {
-        final PriorityQueue<RpcSystemLoader> rpcSystemLoaders =
-                new PriorityQueue<>(Comparator.comparingInt(RpcSystemLoader::getLoadPriority));
+        final List<RpcSystemLoader> rpcSystemLoaders = new ArrayList<>();
         ServiceLoader.load(RpcSystemLoader.class).forEach(rpcSystemLoaders::add);
 
-        final Iterator<RpcSystemLoader> iterator = rpcSystemLoaders.iterator();
+        final Optional<String> selected = RpcOptions.getRpcSystemName(config);
+        if (selected.isPresent()) {
+            final List<String> available =
+                    rpcSystemLoaders.stream()
+                            .map(RpcSystemLoader::getName)
+                            .distinct()
+                            .collect(Collectors.toList());
+            rpcSystemLoaders.removeIf(loader -> !selected.get().equals(loader.getName()));
+            if (rpcSystemLoaders.isEmpty()) {
+                throw new RpcLoaderException(
+                        String.format(
+                                "No RpcSystem named '%s' found. Available: %s.",
+                                selected.get(), available));
+            }
+        }
+        rpcSystemLoaders.sort(Comparator.comparingInt(RpcSystemLoader::getLoadPriority));
 
         Exception loadError = null;
-        while (iterator.hasNext()) {
-            final RpcSystemLoader next = iterator.next();
+        for (RpcSystemLoader loader : rpcSystemLoaders) {
             try {
-                return next.loadRpcSystem(config);
+                return loader.loadRpcSystem(config);
             } catch (Exception e) {
                 loadError = ExceptionUtils.firstOrSuppressed(e, loadError);
             }

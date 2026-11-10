@@ -59,6 +59,11 @@ public class PekkoRpcSystemLoader implements RpcSystemLoader {
     }
 
     @Override
+    public String getName() {
+        return "pekko";
+    }
+
+    @Override
     public RpcSystem loadRpcSystem(Configuration config) {
         try {
             final ClassLoader flinkClassLoader = RpcSystem.class.getClassLoader();

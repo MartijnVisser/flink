@@ -57,6 +57,11 @@ public class FallbackPekkoRpcSystemLoader implements RpcSystemLoader {
     }
 
     @Override
+    public String getName() {
+        return "pekko";
+    }
+
+    @Override
     public RpcSystem loadRpcSystem(Configuration config) {
         try {
             LOG.debug(

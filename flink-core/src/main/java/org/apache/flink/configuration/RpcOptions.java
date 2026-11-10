@@ -24,6 +24,7 @@ import org.apache.flink.annotation.docs.Documentation;
 import org.apache.flink.configuration.description.Description;
 
 import java.time.Duration;
+import java.util.Optional;
 
 import static org.apache.flink.configuration.description.TextElement.code;
 
@@ -46,6 +47,26 @@ public class RpcOptions {
                                                     + "This option should not be enabled in production.",
                                             code("org.apache.flink.runtime.rpc.Local"))
                                     .build());
+
+    /**
+     * Selects the RPC system by the name of its loader. Also read from the system property of the
+     * same name, because tests load the RPC system without a configuration.
+     */
+    @Internal
+    @Documentation.ExcludeFromDocumentation("Internal use only")
+    public static final ConfigOption<String> RPC_SYSTEM =
+            ConfigOptions.key("rpc.system")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Name of the RPC system to load. If unset, the loader with the highest priority is used.");
+
+    public static Optional<String> getRpcSystemName(Configuration config) {
+        final Optional<String> configured = config.getOptional(RPC_SYSTEM);
+        return configured.isPresent()
+                ? configured
+                : Optional.ofNullable(System.getProperty(RPC_SYSTEM.key()));
+    }
 
     public static boolean isForceRpcInvocationSerializationEnabled(Configuration config) {
         return config.getOptional(FORCE_RPC_INVOCATION_SERIALIZATION)

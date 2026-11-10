@@ -27,5 +27,10 @@ public interface RpcSystemLoader {
      */
     int getLoadPriority();
 
+    /** Returns the name by which this loader's RPC system is selected via {@code rpc.system}. */
+    default String getName() {
+        return getClass().getName();
+    }
+
     RpcSystem loadRpcSystem(Configuration config);
 }
