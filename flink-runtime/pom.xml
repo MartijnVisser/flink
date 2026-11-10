@@ -87,6 +87,13 @@ under the License.
 		</dependency>
 
 		<dependency>
+			<!-- alternative RPC system; only used if selected via 'rpc.system' -->
+			<groupId>org.apache.flink</groupId>
+			<artifactId>flink-rpc-grpc-loader</artifactId>
+			<version>${project.version}</version>
+		</dependency>
+
+		<dependency>
 			<!-- provides fallback AkkaRpcSystem loader for the IDE -->
 			<groupId>org.apache.flink</groupId>
 			<artifactId>flink-rpc-akka-loader</artifactId>

@@ -28,6 +28,7 @@ import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
 import org.apache.flink.runtime.rpc.messages.RpcInvocation;
 import org.apache.flink.util.FatalExitExceptionHandler;
+import org.apache.flink.util.MdcUtils;
 import org.apache.flink.util.TernaryBoolean;
 import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 import org.apache.flink.util.concurrent.FutureUtils;
@@ -40,6 +41,7 @@ import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -67,14 +69,20 @@ public class GRpcServer implements RpcServer {
     private final String hostName;
     private final RpcEndpoint rpcEndpoint;
     private final ClassLoader flinkClassLoader;
+    private final Map<String, String> loggingContext;
 
     public GRpcServer(
-            String address, String hostName, RpcEndpoint rpcEndpoint, ClassLoader flinkClassLoader)
+            String address,
+            String hostName,
+            RpcEndpoint rpcEndpoint,
+            ClassLoader flinkClassLoader,
+            Map<String, String> loggingContext)
             throws IOException {
         this.address = address;
         this.hostName = hostName;
         this.rpcEndpoint = rpcEndpoint;
         this.flinkClassLoader = flinkClassLoader;
+        this.loggingContext = loggingContext;
     }
 
     public RpcEndpoint getRpcEndpoint() {
@@ -149,6 +157,8 @@ public class GRpcServer implements RpcServer {
             final MainThreadValidatorUtil mainThreadValidator =
                     new MainThreadValidatorUtil(rpcEndpoint);
             mainThread.submit(mainThreadValidator::enterMainThread);
+            // the thread is dedicated to this endpoint, so the context is set once and never reset
+            mainThread.submit(() -> MdcUtils.withContext(loggingContext));
 
             mainThread.submit(
                     ClassLoadingUtils.withContextClassLoader(

@@ -18,8 +18,8 @@
 
 package org.apache.flink.runtime.rpc.grpc;
 
-import org.apache.flink.configuration.AkkaOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.runtime.rpc.AddressResolution;
 import org.apache.flink.runtime.rpc.RpcService;
 import org.apache.flink.runtime.rpc.RpcSystem;
@@ -187,11 +187,11 @@ public class GRpcSystem implements RpcSystem {
         public RpcService createAndStart() throws IOException {
             if (scheduledExecutorServiceFactory == null) {
                 final double parallelismFactor =
-                        configuration.getDouble(AkkaOptions.FORK_JOIN_EXECUTOR_PARALLELISM_FACTOR);
+                        configuration.get(RpcOptions.FORK_JOIN_EXECUTOR_PARALLELISM_FACTOR);
                 final int minParallelism =
-                        configuration.getInteger(AkkaOptions.FORK_JOIN_EXECUTOR_PARALLELISM_MIN);
+                        configuration.get(RpcOptions.FORK_JOIN_EXECUTOR_PARALLELISM_MIN);
                 final int maxParallelism =
-                        configuration.getInteger(AkkaOptions.FORK_JOIN_EXECUTOR_PARALLELISM_MAX);
+                        configuration.get(RpcOptions.FORK_JOIN_EXECUTOR_PARALLELISM_MAX);
 
                 withExecutorConfiguration(
                         new RpcSystem.ForkJoinExecutorConfiguration(

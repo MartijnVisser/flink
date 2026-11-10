@@ -63,18 +63,18 @@ public class SSLUtils {
 
     private static String[] getEnabledProtocols(final Configuration config) {
         checkNotNull(config, "config must not be null");
-        return config.getString(SecurityOptions.SSL_PROTOCOL).split(",");
+        return config.get(SecurityOptions.SSL_PROTOCOL).split(",");
     }
 
     private static String[] getEnabledCipherSuites(final Configuration config) {
         checkNotNull(config, "config must not be null");
-        return config.getString(SecurityOptions.SSL_ALGORITHMS).split(",");
+        return config.get(SecurityOptions.SSL_ALGORITHMS).split(",");
     }
 
     @VisibleForTesting
     static SslProvider getSSLProvider(final Configuration config) {
         checkNotNull(config, "config must not be null");
-        String providerString = config.getString(SecurityOptions.SSL_PROVIDER);
+        String providerString = config.get(SecurityOptions.SSL_PROVIDER);
         if (providerString.equalsIgnoreCase("OPENSSL")) {
             if (OpenSsl.isAvailable()) {
                 return OPENSSL;
@@ -115,7 +115,7 @@ public class SSLUtils {
         }
 
         String certFingerprint =
-                config.getString(
+                config.get(
                         internal
                                 ? SecurityOptions.SSL_INTERNAL_CERT_FINGERPRINT
                                 : SecurityOptions.SSL_REST_CERT_FINGERPRINT);
@@ -134,7 +134,10 @@ public class SSLUtils {
 
     private static KeyManagerFactory getKeyManagerFactory(
             Configuration config, boolean internal, SslProvider provider)
-            throws KeyStoreException, IOException, NoSuchAlgorithmException, CertificateException,
+            throws KeyStoreException,
+                    IOException,
+                    NoSuchAlgorithmException,
+                    CertificateException,
                     UnrecoverableKeyException {
         String keystoreFilePath =
                 getAndCheckOption(
@@ -197,8 +200,8 @@ public class SSLUtils {
 
         String[] sslProtocols = getEnabledProtocols(config);
         List<String> ciphers = Arrays.asList(getEnabledCipherSuites(config));
-        int sessionCacheSize = config.getInteger(SecurityOptions.SSL_INTERNAL_SESSION_CACHE_SIZE);
-        int sessionTimeoutMs = config.getInteger(SecurityOptions.SSL_INTERNAL_SESSION_TIMEOUT);
+        int sessionCacheSize = config.get(SecurityOptions.SSL_INTERNAL_SESSION_CACHE_SIZE);
+        int sessionTimeoutMs = config.get(SecurityOptions.SSL_INTERNAL_SESSION_TIMEOUT);
 
         KeyManagerFactory kmf = getKeyManagerFactory(config, true, provider);
         TrustManagerFactory tmf = getTrustManagerFactory(config, true);
@@ -218,7 +221,10 @@ public class SSLUtils {
                 .trustManager(tmf)
                 .clientAuth(clientAuth)
                 .sessionCacheSize(sessionCacheSize)
-                .sessionTimeout(sessionTimeoutMs / 1000);
+                .sessionTimeout(sessionTimeoutMs / 1000)
+                // Netty 4.2 enables hostname verification by default; same as flink-runtime's
+                // SSLUtils, internal connectivity relies on mutual authentication instead
+                .endpointIdentificationAlgorithm(null);
     }
 
     // ------------------------------------------------------------------------
@@ -229,7 +235,7 @@ public class SSLUtils {
             Configuration config,
             ConfigOption<String> primaryOption,
             ConfigOption<String> fallbackOption) {
-        String value = config.getString(primaryOption, config.getString(fallbackOption));
+        String value = config.get(primaryOption, config.get(fallbackOption));
         if (value != null) {
             return value;
         } else {

@@ -18,8 +18,8 @@
 
 package org.apache.flink.runtime.rpc.grpc;
 
-import org.apache.flink.configuration.AkkaOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.runtime.concurrent.ClassLoadingUtils;
 import org.apache.flink.runtime.net.SSLUtils;
 import org.apache.flink.runtime.rpc.FencedRpcEndpoint;
@@ -131,8 +131,8 @@ public class GRpcService implements RpcService, BindableService {
 
         this.externalAddress = externalAddress;
 
-        this.rpcTimeout = configuration.get(AkkaOptions.ASK_TIMEOUT_DURATION);
-        this.captureAskCallStack = configuration.get(AkkaOptions.CAPTURE_ASK_CALLSTACK);
+        this.rpcTimeout = configuration.get(RpcOptions.ASK_TIMEOUT_DURATION);
+        this.captureAskCallStack = configuration.get(RpcOptions.CAPTURE_ASK_CALLSTACK);
 
         this.serverSpec = new GRpcServerSpec(flinkClassLoader);
 
@@ -354,7 +354,7 @@ public class GRpcService implements RpcService, BindableService {
         final Function<String, ManagedChannelBuilder<?>> channelBuilder;
         final Function<Channel, ClientCall<Message<?>, Message<?>>> callFunction;
         final boolean isLocal;
-        if (!AkkaOptions.isForceRpcInvocationSerializationEnabled(configuration)
+        if (!RpcOptions.isForceRpcInvocationSerializationEnabled(configuration)
                 && actualAddress.equals(this.getInternalAddress() + ":" + this.getPort())
                 && resolveTarget(target).isPresent()) {
             return internalLocalConnect(address);
@@ -471,14 +471,19 @@ public class GRpcService implements RpcService, BindableService {
     }
 
     @Override
-    public <C extends RpcEndpoint & RpcGateway> RpcServer startServer(C rpcEndpoint) {
+    public <C extends RpcEndpoint & RpcGateway> RpcServer startServer(
+            C rpcEndpoint, Map<String, String> loggingContext) {
         final String endpointAddress =
                 getInternalAddress() + ":" + getPort() + "@" + rpcEndpoint.getEndpointId();
         LOG.info("Starting RPC server {}.", endpointAddress);
         try {
             GRpcServer gRpcServer =
                     new GRpcServer(
-                            endpointAddress, getInternalAddress(), rpcEndpoint, flinkClassLoader);
+                            endpointAddress,
+                            getInternalAddress(),
+                            rpcEndpoint,
+                            flinkClassLoader,
+                            loggingContext);
             targets.put(rpcEndpoint.getEndpointId(), gRpcServer);
             return gRpcServer;
         } catch (IOException e) {

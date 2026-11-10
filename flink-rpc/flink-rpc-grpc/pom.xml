@@ -26,7 +26,7 @@ under the License.
 	<parent>
 		<groupId>org.apache.flink</groupId>
 		<artifactId>flink-rpc</artifactId>
-		<version>1.18-SNAPSHOT</version>
+		<version>2.5-SNAPSHOT</version>
 	</parent>
 
 	<artifactId>flink-rpc-grpc</artifactId>
@@ -34,7 +34,8 @@ under the License.
 	<packaging>jar</packaging>
 
 	<properties>
-		<flink.grpc.version>1.52.1</flink.grpc.version>
+		<!-- grpc-netty of this version is built against Netty 4.2.17.Final, the version of flink-shaded-netty. -->
+		<flink.grpc.version>1.85.1</flink.grpc.version>
 	</properties>
 
 	<dependencies>
@@ -51,44 +52,27 @@ under the License.
 			<scope>provided</scope>
 		</dependency>
 		<dependency>
+			<!-- grpc-netty is relocated onto this Netty; io.netty is not bundled. -->
+			<groupId>org.apache.flink</groupId>
+			<artifactId>flink-shaded-netty</artifactId>
+			<scope>provided</scope>
+		</dependency>
+
+		<dependency>
 			<groupId>io.grpc</groupId>
 			<artifactId>grpc-core</artifactId>
-			<exclusions>
-				<exclusion>
-					<groupId>com.google.android</groupId>
-					<artifactId>*</artifactId>
-				</exclusion>
-				<exclusion>
-					<groupId>com.google.errorprone</groupId>
-					<artifactId>*</artifactId>
-				</exclusion>
-				<exclusion>
-					<groupId>com.google.guava</groupId>
-					<artifactId>listenablefuture</artifactId>
-				</exclusion>
-				<exclusion>
-					<groupId>org.checkerframework</groupId>
-					<artifactId>*</artifactId>
-				</exclusion>
-				<exclusion>
-					<groupId>org.codehaus.mojo</groupId>
-					<artifactId>animal-sniffer-annotations</artifactId>
-				</exclusion>
-			</exclusions>
+			<optional>${flink.markBundledAsOptional}</optional>
 		</dependency>
 		<dependency>
 			<groupId>io.grpc</groupId>
-			<artifactId>grpc-netty</artifactId>
-			<exclusions>
-				<exclusion>
-					<groupId>com.google.errorprone</groupId>
-					<artifactId>*</artifactId>
-				</exclusion>
-			</exclusions>
+			<artifactId>grpc-inprocess</artifactId>
+			<optional>${flink.markBundledAsOptional}</optional>
 		</dependency>
 		<dependency>
-			<groupId>org.apache.flink</groupId>
-			<artifactId>flink-test-utils-junit</artifactId>
+			<!-- The io.netty dependencies are only used for compilation and tests; see the shade-plugin configuration. -->
+			<groupId>io.grpc</groupId>
+			<artifactId>grpc-netty</artifactId>
+			<optional>${flink.markBundledAsOptional}</optional>
 		</dependency>
 
 		<dependency>
@@ -102,6 +86,11 @@ under the License.
 			<artifactId>jsr305</artifactId>
 			<scope>provided</scope>
 		</dependency>
+
+		<dependency>
+			<groupId>org.apache.flink</groupId>
+			<artifactId>flink-test-utils-junit</artifactId>
+		</dependency>
 	</dependencies>
 
 	<dependencyManagement>
@@ -112,35 +101,12 @@ under the License.
 				<version>${flink.grpc.version}</version>
 				<type>pom</type>
 				<scope>import</scope>
-				<exclusions>
-					<exclusion>
-						<groupId>com.google.android</groupId>
-						<artifactId>*</artifactId>
-					</exclusion>
-					<exclusion>
-						<groupId>com.google.errorprone</groupId>
-						<artifactId>*</artifactId>
-					</exclusion>
-					<exclusion>
-						<groupId>com.google.findbugs</groupId>
-						<artifactId>*</artifactId>
-					</exclusion>
-					<exclusion>
-						<groupId>org.checkerframework</groupId>
-						<artifactId>*</artifactId>
-					</exclusion>
-					<exclusion>
-						<groupId>org.codehaus.mojo</groupId>
-						<artifactId>animal-sniffer-annotations</artifactId>
-					</exclusion>
-				</exclusions>
 			</dependency>
 		</dependencies>
 	</dependencyManagement>
 
 	<build>
 		<plugins>
-
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-shade-plugin</artifactId>
@@ -157,9 +123,28 @@ under the License.
 									<include>*</include>
 								</includes>
 								<excludes>
-									<exclude>org.slf4j:slf4j-api</exclude>
+									<!-- Netty is provided by flink-shaded-netty from the Flink classpath. -->
+									<exclude>io.netty:*</exclude>
+									<!-- compile-time annotations only -->
+									<exclude>com.google.android:annotations</exclude>
+									<exclude>com.google.code.findbugs:jsr305</exclude>
+									<exclude>com.google.errorprone:error_prone_annotations</exclude>
+									<exclude>com.google.guava:listenablefuture</exclude>
+									<exclude>com.google.j2objc:j2objc-annotations</exclude>
+									<exclude>org.codehaus.mojo:animal-sniffer-annotations</exclude>
+									<exclude>org.jspecify:jspecify</exclude>
 								</excludes>
 							</artifactSet>
+							<relocations>
+								<relocation>
+									<pattern>io.netty.</pattern>
+									<shadedPattern>org.apache.flink.shaded.netty4.io.netty.</shadedPattern>
+								</relocation>
+							</relocations>
+							<transformers>
+								<!-- gRPC discovers transports, name resolvers and load balancers via service files spread over several jars. -->
+								<transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+							</transformers>
 						</configuration>
 					</execution>
 				</executions>

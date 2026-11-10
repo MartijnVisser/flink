@@ -25,6 +25,7 @@ import org.apache.flink.runtime.rpc.CleanupOnCloseRpcSystem;
 import org.apache.flink.runtime.rpc.RpcSystem;
 import org.apache.flink.runtime.rpc.RpcSystemLoader;
 import org.apache.flink.runtime.rpc.exceptions.RpcLoaderException;
+import org.apache.flink.util.FileUtils;
 import org.apache.flink.util.IOUtils;
 
 import java.io.IOException;
@@ -48,9 +49,17 @@ public class GRpcSystemLoader implements RpcSystemLoader {
     static final String HINT_USAGE =
             "mvn clean package -pl flink-rpc/flink-rpc-grpc,flink-rpc/flink-rpc-grpc-loader -DskipTests";
 
+    /** Lower priority than the Pekko loaders, so that Pekko stays the default RPC system. */
+    static final int LOAD_PRIORITY = 10;
+
     @Override
     public int getLoadPriority() {
-        return 0;
+        return LOAD_PRIORITY;
+    }
+
+    @Override
+    public String getName() {
+        return "grpc";
     }
 
     @Override
@@ -59,7 +68,7 @@ public class GRpcSystemLoader implements RpcSystemLoader {
             final ClassLoader flinkClassLoader = RpcSystem.class.getClassLoader();
 
             final Path tmpDirectory = Paths.get(ConfigurationUtils.parseTempDirectories(config)[0]);
-            Files.createDirectories(tmpDirectory);
+            Files.createDirectories(FileUtils.getTargetPathIfContainsSymbolicPath(tmpDirectory));
             final Path tempFile =
                     Files.createFile(
                             tmpDirectory.resolve("flink-rpc-grpc_" + UUID.randomUUID() + ".jar"));
