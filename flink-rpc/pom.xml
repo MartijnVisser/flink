@@ -39,5 +39,6 @@ under the License.
 		<module>flink-rpc-grpc</module>
 		<module>flink-rpc-grpc-loader</module>
 		<module>flink-rpc-netty</module>
+		<module>flink-rpc-contract-tests</module>
 	</modules>
 </project>
