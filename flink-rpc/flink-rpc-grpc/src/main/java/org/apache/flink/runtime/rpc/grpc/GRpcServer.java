@@ -26,6 +26,7 @@ import org.apache.flink.runtime.rpc.RpcServer;
 import org.apache.flink.runtime.rpc.exceptions.FencingTokenException;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
+import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
 import org.apache.flink.runtime.rpc.messages.RpcInvocation;
 import org.apache.flink.util.FatalExitExceptionHandler;
 import org.apache.flink.util.MdcUtils;
@@ -208,6 +209,13 @@ public class GRpcServer implements RpcServer {
                         new FencingTokenException(
                                 String.format(
                                         "Fencing token not set: Ignoring message %s sent to %s because the fencing token is null.",
+                                        rpcInvocation, rpcEndpoint.getAddress())));
+            } else if (fencingToken == null && rpcInvocation != null) {
+                // sent through a gateway that was created without a fencing token
+                return FutureUtils.completedExceptionally(
+                        new RpcRuntimeException(
+                                String.format(
+                                        "Unfenced message %s sent to fenced endpoint %s. All messages have to carry a fencing token.",
                                         rpcInvocation, rpcEndpoint.getAddress())));
             } else {
 

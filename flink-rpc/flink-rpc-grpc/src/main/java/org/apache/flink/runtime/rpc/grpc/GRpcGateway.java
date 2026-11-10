@@ -120,7 +120,12 @@ public class GRpcGateway<F extends Serializable>
 
         Object result;
 
-        if (declaringClass.equals(Object.class)
+        if (declaringClass.equals(FencedRpcGateway.class) && fencingToken == null) {
+            throw new UnsupportedOperationException(
+                    "This gateway was retrieved without a fencing token and does not support FencedRpcGateway#"
+                            + method.getName()
+                            + ".");
+        } else if (declaringClass.equals(Object.class)
                 || declaringClass.equals(RpcGateway.class)
                 || declaringClass.equals(FencedRpcGateway.class)
                 || declaringClass.equals(AutoCloseableAsync.class)
