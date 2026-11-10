@@ -222,10 +222,7 @@ public class SSLUtils {
                 .trustManager(tmf)
                 .clientAuth(clientAuth)
                 .sessionCacheSize(sessionCacheSize)
-                .sessionTimeout(sessionTimeoutMs / 1000)
-                // Netty 4.2 enables hostname verification by default; same as flink-runtime's
-                // SSLUtils, internal connectivity relies on mutual authentication instead
-                .endpointIdentificationAlgorithm(null);
+                .sessionTimeout(sessionTimeoutMs / 1000);
     }
 
     // ------------------------------------------------------------------------

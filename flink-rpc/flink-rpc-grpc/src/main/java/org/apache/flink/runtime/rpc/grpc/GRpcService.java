@@ -275,7 +275,12 @@ public class GRpcService implements RpcService, BindableService {
                     SSLUtils.createInternalNettySSLContext(configuration, true);
             sslContext =
                     nettySslContextBuilder != null
-                            ? GrpcSslContexts.configure(nettySslContextBuilder).build()
+                            ? GrpcSslContexts.configure(nettySslContextBuilder)
+                                    // gRPC enables hostname verification by default; internal
+                                    // certificates do not carry the hosts' names. gRPC only
+                                    // leaves a non-null algorithm alone, so use the empty one.
+                                    .endpointIdentificationAlgorithm("")
+                                    .build()
                             : null;
         } catch (Exception e) {
             throw new RuntimeException(e);
