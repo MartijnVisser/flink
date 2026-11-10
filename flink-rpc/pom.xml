@@ -38,5 +38,6 @@ under the License.
 		<module>flink-rpc-akka-loader</module>
 		<module>flink-rpc-grpc</module>
 		<module>flink-rpc-grpc-loader</module>
+		<module>flink-rpc-netty</module>
 	</modules>
 </project>

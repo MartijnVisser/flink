@@ -1,0 +1,453 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.flink.runtime.rpc.netty;
+
+import org.apache.flink.runtime.rpc.exceptions.HandshakeException;
+import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
+import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
+import org.apache.flink.runtime.rpc.exceptions.RpcException;
+import org.apache.flink.util.InstantiationUtil;
+import org.apache.flink.util.SerializedThrowable;
+import org.apache.flink.util.concurrent.ExecutorThreadFactory;
+
+import org.apache.flink.shaded.netty4.io.netty.bootstrap.Bootstrap;
+import org.apache.flink.shaded.netty4.io.netty.bootstrap.ServerBootstrap;
+import org.apache.flink.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
+import org.apache.flink.shaded.netty4.io.netty.channel.Channel;
+import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFuture;
+import org.apache.flink.shaded.netty4.io.netty.channel.ChannelHandlerContext;
+import org.apache.flink.shaded.netty4.io.netty.channel.ChannelInitializer;
+import org.apache.flink.shaded.netty4.io.netty.channel.ChannelOption;
+import org.apache.flink.shaded.netty4.io.netty.channel.EventLoopGroup;
+import org.apache.flink.shaded.netty4.io.netty.channel.SimpleChannelInboundHandler;
+import org.apache.flink.shaded.netty4.io.netty.channel.group.ChannelGroup;
+import org.apache.flink.shaded.netty4.io.netty.channel.group.DefaultChannelGroup;
+import org.apache.flink.shaded.netty4.io.netty.channel.nio.NioEventLoopGroup;
+import org.apache.flink.shaded.netty4.io.netty.channel.socket.nio.NioServerSocketChannel;
+import org.apache.flink.shaded.netty4.io.netty.channel.socket.nio.NioSocketChannel;
+import org.apache.flink.shaded.netty4.io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import org.apache.flink.shaded.netty4.io.netty.handler.flush.FlushConsolidationHandler;
+import org.apache.flink.shaded.netty4.io.netty.handler.ssl.SslContext;
+import org.apache.flink.shaded.netty4.io.netty.handler.ssl.SslHandler;
+import org.apache.flink.shaded.netty4.io.netty.util.concurrent.GlobalEventExecutor;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * The network side of a {@link NettyRpcService}: a server that accepts connections from other RPC
+ * services and one outgoing {@link Connection} per remote service. Requests travel on the
+ * connection of the service that makes them, responses travel back on the same connection.
+ */
+final class Transport {
+
+    private static final Logger LOG = LoggerFactory.getLogger(Transport.class);
+
+    private static final int IO_THREADS = 2;
+
+    private final NettyRpcService service;
+    private final NettyRpcConfiguration configuration;
+    private final ClassLoader flinkClassLoader;
+    private final EventLoopGroup eventLoopGroup;
+    private final ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private final Map<String, Connection> connections = new ConcurrentHashMap<>();
+    private final Bootstrap bootstrap;
+    @Nullable private final SslContext clientSslContext;
+    @Nullable private final SslContext serverSslContext;
+    private final int port;
+
+    Transport(
+            NettyRpcService service,
+            NettyRpcConfiguration configuration,
+            String componentName,
+            String bindAddress,
+            int bindPort)
+            throws Exception {
+        this.service = service;
+        this.configuration = configuration;
+        this.flinkClassLoader = service.getFlinkClassLoader();
+        this.clientSslContext =
+                configuration.sslEnabled
+                        ? NettyRpcSsl.createContext(configuration.configuration, true)
+                        : null;
+        this.serverSslContext =
+                configuration.sslEnabled
+                        ? NettyRpcSsl.createContext(configuration.configuration, false)
+                        : null;
+        this.eventLoopGroup =
+                new NioEventLoopGroup(
+                        IO_THREADS, new ExecutorThreadFactory(componentName + "-rpc-io"));
+        this.bootstrap =
+                new Bootstrap()
+                        .group(eventLoopGroup)
+                        .channel(NioSocketChannel.class)
+                        .option(ChannelOption.ALLOCATOR, UnpooledByteBufAllocator.DEFAULT)
+                        .option(ChannelOption.TCP_NODELAY, true)
+                        .option(ChannelOption.SO_KEEPALIVE, true)
+                        .option(
+                                ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                                (int) configuration.connectTimeout.toMillis());
+        try {
+            final Channel serverChannel =
+                    new ServerBootstrap()
+                            .group(eventLoopGroup)
+                            .channel(NioServerSocketChannel.class)
+                            .childOption(ChannelOption.ALLOCATOR, UnpooledByteBufAllocator.DEFAULT)
+                            .childOption(ChannelOption.TCP_NODELAY, true)
+                            .childOption(ChannelOption.SO_KEEPALIVE, true)
+                            .childHandler(
+                                    new ChannelInitializer<Channel>() {
+                                        @Override
+                                        protected void initChannel(Channel channel) {
+                                            channels.add(channel);
+                                            initPipeline(channel, null, null, -1);
+                                        }
+                                    })
+                            .bind(bindAddress, bindPort)
+                            .syncUninterruptibly()
+                            .channel();
+            channels.add(serverChannel);
+            this.port = ((java.net.InetSocketAddress) serverChannel.localAddress()).getPort();
+        } catch (Throwable t) {
+            eventLoopGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+            throw t;
+        }
+    }
+
+    int getPort() {
+        return port;
+    }
+
+    /** Sum over all connections; exposed for leak checks. */
+    int getPendingRequests() {
+        return connections.values().stream().mapToInt(Connection::getPendingRequests).sum();
+    }
+
+    private void initPipeline(
+            Channel channel,
+            @Nullable Connection connection,
+            @Nullable String host,
+            int remotePort) {
+        if (configuration.sslEnabled) {
+            final SslHandler sslHandler =
+                    connection == null
+                            ? serverSslContext.newHandler(channel.alloc())
+                            : clientSslContext.newHandler(channel.alloc(), host, remotePort);
+            NettyRpcSsl.applyTimeouts(sslHandler, configuration.configuration);
+            channel.pipeline().addLast(sslHandler);
+        }
+        channel.pipeline()
+                .addLast(new FlushConsolidationHandler(256, true))
+                .addLast(
+                        new LengthFieldBasedFrameDecoder(
+                                (int)
+                                        Math.min(
+                                                Integer.MAX_VALUE,
+                                                configuration.maximumFramesize
+                                                        + FrameCodec.HEADER_ALLOWANCE),
+                                0,
+                                FrameCodec.LENGTH_FIELD_BYTES,
+                                0,
+                                FrameCodec.LENGTH_FIELD_BYTES))
+                .addLast(new FrameCodec())
+                .addLast(new ChannelHandler(connection));
+    }
+
+    /** Returns the connection to the given service, dialing if there is none. */
+    Connection connection(NettyRpcUrl url) {
+        return connections.compute(
+                url.hostPort,
+                (hostPort, existing) -> {
+                    if (existing != null && !existing.isClosed()) {
+                        return existing;
+                    }
+                    final Connection connection = new Connection(service, hostPort);
+                    final ChannelFuture channelFuture =
+                            bootstrap
+                                    .clone()
+                                    .handler(
+                                            new ChannelInitializer<Channel>() {
+                                                @Override
+                                                protected void initChannel(Channel channel) {
+                                                    channels.add(channel);
+                                                    initPipeline(
+                                                            channel,
+                                                            connection,
+                                                            url.host,
+                                                            url.port);
+                                                }
+                                            })
+                                    .connect(url.host, url.port);
+                    connection.setChannelFuture(channelFuture);
+                    channelFuture.addListener(
+                            connected -> {
+                                if (!connected.isSuccess()) {
+                                    LOG.debug(
+                                            "Could not connect to {}.",
+                                            hostPort,
+                                            connected.cause());
+                                    connections.remove(hostPort, connection);
+                                    connection.close(connected.cause());
+                                }
+                            });
+                    return connection;
+                });
+    }
+
+    /** Asks the remote service whether it has the endpoint and whether it supports the gateway. */
+    CompletableFuture<Void> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeInt(NettyRpcService.VERSION);
+            out.writeUTF(gateway.getName());
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        final CompletableFuture<Object> response =
+                connection(url).request(Frame.CONNECT, url.endpointName, bytes.toByteArray());
+        service.timeoutAfter(response, configuration.askTimeout, address);
+        return response.handle(
+                (ignored, failure) -> {
+                    if (failure instanceof HandshakeException) {
+                        throw new java.util.concurrent.CompletionException(failure);
+                    } else if (failure != null) {
+                        throw new java.util.concurrent.CompletionException(
+                                new RpcConnectionException(
+                                        String.format(
+                                                "Could not connect to rpc endpoint under address %s.",
+                                                address),
+                                        failure));
+                    }
+                    return null;
+                });
+    }
+
+    CompletableFuture<Void> close() {
+        final CompletableFuture<Void> closed = new CompletableFuture<>();
+        channels.close()
+                .addListener(
+                        ignored ->
+                                eventLoopGroup
+                                        .shutdownGracefully(0, 1, TimeUnit.SECONDS)
+                                        .addListener(alsoIgnored -> closed.complete(null)));
+        return closed;
+    }
+
+    private static byte[] serializeFailure(Throwable failure) {
+        try {
+            return InstantiationUtil.serializeObject(failure);
+        } catch (Throwable t) {
+            // an exception that cannot travel must not turn into a timeout at the caller
+            try {
+                return InstantiationUtil.serializeObject(new SerializedThrowable(failure));
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    /** Handles the frames of one channel, in either direction. */
+    private final class ChannelHandler extends SimpleChannelInboundHandler<Frame> {
+
+        /** Null for channels accepted by the server. */
+        @Nullable private final Connection connection;
+
+        private final AtomicLong inboundBytes = new AtomicLong();
+        private Mailbox<Frame> requests;
+        private volatile Channel channel;
+
+        private ChannelHandler(@Nullable Connection connection) {
+            this.connection = connection;
+        }
+
+        @Override
+        public void handlerAdded(ChannelHandlerContext ctx) {
+            channel = ctx.channel();
+            // one mailbox per channel keeps the order of requests while they are deserialized
+            // off the I/O thread
+            requests = new Mailbox<>(service.getDispatcher(), this::handleRequest, frame -> {});
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, Frame frame) {
+            if (frame.isRequest()) {
+                if (inboundBytes.addAndGet(frame.payload.length)
+                        > configuration.inboundHighWaterMark) {
+                    // stop reading until the endpoints have caught up; the sender's TCP window
+                    // fills and its outbound limit turns that into an error at the caller
+                    channel.config().setAutoRead(false);
+                }
+                requests.offer(frame);
+            } else if (connection != null) {
+                service.runDetached(() -> handleResponse(frame));
+            }
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) {
+            requests.close();
+            if (connection != null) {
+                connections.remove(connection.getRemoteHostPort(), connection);
+                connection.close(null);
+            }
+            ctx.fireChannelInactive();
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            LOG.debug("Closing RPC connection {} after an error.", ctx.channel(), cause);
+            if (connection != null) {
+                connections.remove(connection.getRemoteHostPort(), connection);
+                connection.close(cause);
+            }
+            ctx.close();
+        }
+
+        private void release(int size) {
+            if (inboundBytes.addAndGet(-size) <= configuration.inboundHighWaterMark / 2
+                    && !channel.config().isAutoRead()) {
+                channel.config().setAutoRead(true);
+            }
+        }
+
+        private void handleResponse(Frame frame) {
+            try {
+                if (frame.type == Frame.FAILURE) {
+                    final Throwable failure =
+                            InstantiationUtil.deserializeObject(frame.payload, flinkClassLoader);
+                    connection.complete(frame.id, null, failure);
+                } else if (frame.type == Frame.RESPONSE) {
+                    connection.complete(frame.id, new SerializedResult(frame.payload), null);
+                } else {
+                    connection.complete(frame.id, null, null);
+                }
+            } catch (Throwable t) {
+                connection.complete(
+                        frame.id, null, new RpcException("Could not read the RPC response.", t));
+            }
+        }
+
+        private void handleRequest(Frame frame) {
+            final int size = frame.payload.length;
+            try {
+                if (frame.type == Frame.CONNECT) {
+                    handleConnect(frame);
+                    release(size);
+                    return;
+                }
+                final Envelope.Responder responder =
+                        frame.type == Frame.ASK ? responder(frame.id) : null;
+                final EndpointActor actor = service.lookup(frame.name);
+                if (actor == null) {
+                    if (responder != null) {
+                        responder.failure(
+                                new RecipientUnreachableException(
+                                        String.valueOf(channel.remoteAddress()),
+                                        service.addressOf(frame.name),
+                                        "no such endpoint"));
+                    }
+                    release(size);
+                    return;
+                }
+                final Object message;
+                try {
+                    message = InstantiationUtil.deserializeObject(frame.payload, flinkClassLoader);
+                } catch (Throwable t) {
+                    LOG.warn("Could not deserialize an RPC sent to {}.", frame.name, t);
+                    if (responder != null) {
+                        responder.failure(
+                                new RpcException(
+                                        "Could not deserialize the RPC sent to " + frame.name + '.',
+                                        t));
+                    }
+                    release(size);
+                    return;
+                }
+                actor.enqueue(new Envelope(message, responder, true, () -> release(size)));
+            } catch (Throwable t) {
+                LOG.error("Unexpected error while handling an RPC for {}.", frame.name, t);
+                release(size);
+            }
+        }
+
+        private void handleConnect(Frame frame) throws IOException {
+            final Envelope.Responder responder = responder(frame.id);
+            final int version;
+            final String gatewayName;
+            try (DataInputStream in =
+                    new DataInputStream(new ByteArrayInputStream(frame.payload))) {
+                version = in.readInt();
+                gatewayName = in.readUTF();
+            }
+            final EndpointActor actor = service.lookup(frame.name);
+            if (actor == null) {
+                responder.failure(
+                        new RpcConnectionException(
+                                "No rpc endpoint with name "
+                                        + frame.name
+                                        + " at "
+                                        + service.addressOf(frame.name)
+                                        + '.'));
+            } else if (version != NettyRpcService.VERSION) {
+                responder.failure(
+                        new HandshakeException(
+                                String.format(
+                                        "Version mismatch between source (%s) and target (%s) rpc component. Please verify that all components have the same version.",
+                                        version, NettyRpcService.VERSION)));
+            } else if (!NettyRpcService.supportsGateway(actor, gatewayName, flinkClassLoader)) {
+                responder.failure(
+                        new HandshakeException(
+                                String.format(
+                                        "The rpc endpoint does not support the gateway %s.",
+                                        gatewayName.substring(gatewayName.lastIndexOf('.') + 1))));
+            } else {
+                channel.writeAndFlush(Frame.empty(Frame.CONNECT_OK, frame.id));
+            }
+        }
+
+        private Envelope.Responder responder(long id) {
+            return new Envelope.Responder() {
+                @Override
+                public void success(@Nullable Object value) {
+                    channel.writeAndFlush(
+                            new Frame(Frame.RESPONSE, id, "", ((SerializedResult) value).bytes));
+                }
+
+                @Override
+                public void failure(Throwable cause) {
+                    channel.writeAndFlush(
+                            new Frame(Frame.FAILURE, id, "", serializeFailure(cause)));
+                }
+            };
+        }
+    }
+}

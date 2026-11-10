@@ -1,0 +1,117 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.flink.runtime.rpc.netty;
+
+import org.apache.flink.runtime.rpc.exceptions.RpcException;
+import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
+import org.apache.flink.util.InstantiationUtil;
+import org.apache.flink.util.concurrent.FutureUtils;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+
+/** Target for an endpoint of another RPC service; messages are serialized by the caller. */
+final class RemoteTarget implements RpcTarget {
+
+    private final NettyRpcService service;
+    private final Transport transport;
+    private final NettyRpcUrl url;
+    private final String address;
+
+    RemoteTarget(NettyRpcService service, Transport transport, NettyRpcUrl url, String address) {
+        this.service = service;
+        this.transport = transport;
+        this.url = url;
+        this.address = address;
+    }
+
+    @Override
+    public boolean isLocal() {
+        return false;
+    }
+
+    @Override
+    public void tell(Object message) {
+        final byte[] payload;
+        final Connection connection;
+        try {
+            payload = serialize(message);
+            connection = transport.connection(url);
+            checkOutboundLimit(connection, payload.length);
+        } catch (RpcException e) {
+            // a fire-and-forget call has no future to fail, so the caller gets the error directly
+            throw new RpcRuntimeException(e.getMessage(), e);
+        }
+        connection.send(new Frame(Frame.TELL, 0L, url.endpointName, payload), null);
+    }
+
+    @Override
+    public CompletableFuture<Object> ask(Object message, Duration timeout) {
+        final byte[] payload;
+        final Connection connection;
+        try {
+            payload = serialize(message);
+            connection = transport.connection(url);
+            checkOutboundLimit(connection, payload.length);
+        } catch (RpcException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+        final CompletableFuture<Object> response =
+                connection.request(Frame.ASK, url.endpointName, payload);
+        service.timeoutAfter(response, timeout, address);
+        return response;
+    }
+
+    private byte[] serialize(Object message) throws RpcException {
+        final byte[] payload;
+        try {
+            payload = InstantiationUtil.serializeObject(message);
+        } catch (IOException e) {
+            throw new RpcException(
+                    "Could not serialize " + message + " sent to " + address + '.', e);
+        }
+        final long maximumFramesize = service.getConfiguration().maximumFramesize;
+        if (payload.length > maximumFramesize) {
+            throw new RpcException(
+                    "The size "
+                            + payload.length
+                            + " of "
+                            + message
+                            + " sent to "
+                            + address
+                            + " exceeds the maximum size "
+                            + maximumFramesize
+                            + " .");
+        }
+        return payload;
+    }
+
+    private void checkOutboundLimit(Connection connection, int size) throws RpcException {
+        final long limit = service.getConfiguration().outboundLimit;
+        if (connection.getOutboundBytes() + size > limit) {
+            throw new RpcException(
+                    "More than "
+                            + limit
+                            + " bytes are waiting to be sent to "
+                            + address
+                            + ". The recipient does not read them fast enough.");
+        }
+    }
+}
