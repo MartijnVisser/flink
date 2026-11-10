@@ -19,9 +19,7 @@
 package org.apache.flink.runtime.rpc.netty;
 
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
-import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
 import org.apache.flink.util.InstantiationUtil;
-import org.apache.flink.util.concurrent.FutureUtils;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -63,49 +61,65 @@ final class RemoteTarget implements RpcTarget {
 
     @Override
     public void tell(Object message) {
-        final byte[] payload;
-        try {
-            payload = serialize(message);
-        } catch (RpcException e) {
-            // the caller's own argument is at fault, and a fire-and-forget call has no future to
-            // fail, so the caller gets the error directly
-            throw new RpcRuntimeException(e.getMessage(), e);
-        }
         final Connection connection = transport.connection(url);
-        try {
-            checkOutboundLimit(connection, payload.length);
-        } catch (RpcException e) {
-            // delivery of fire-and-forget calls is at most once; the state of the connection is
-            // not the caller's error
-            final long dropped = droppedTells.incrementAndGet();
-            final long now = System.nanoTime();
-            final long last = lastDropLogNanos.get();
-            if (now - last > 1_000_000_000L && lastDropLogNanos.compareAndSet(last, now)) {
-                LOG.error(
-                        "Dropping {} sent to {} ({} calls dropped so far).",
-                        message,
-                        address,
-                        dropped,
-                        e);
-            }
-            return;
-        }
-        connection.send(new Frame(Frame.TELL, 0L, wireName, payload), null);
+        connection.sequenced(
+                wireName,
+                () -> serialize(message),
+                (payload, failure) -> {
+                    if (failure != null) {
+                        // a fire-and-forget call has no future to fail
+                        LOG.error("Could not send {} to {}.", message, address, failure);
+                        return;
+                    }
+                    try {
+                        checkOutboundLimit(connection, payload.length);
+                    } catch (RpcException e) {
+                        // delivery of fire-and-forget calls is at most once
+                        final long dropped = droppedTells.incrementAndGet();
+                        final long now = System.nanoTime();
+                        final long last = lastDropLogNanos.get();
+                        if (now - last > 1_000_000_000L
+                                && lastDropLogNanos.compareAndSet(last, now)) {
+                            LOG.error(
+                                    "Dropping {} sent to {} ({} calls dropped so far).",
+                                    message,
+                                    address,
+                                    dropped,
+                                    e);
+                        }
+                        return;
+                    }
+                    connection.send(new Frame(Frame.TELL, 0L, wireName, payload), null);
+                });
     }
 
     @Override
     public CompletableFuture<Object> ask(Object message, Duration timeout) {
-        final byte[] payload;
-        final Connection connection;
-        try {
-            payload = serialize(message);
-            connection = transport.connection(url);
-            checkOutboundLimit(connection, payload.length);
-        } catch (RpcException e) {
-            return FutureUtils.completedExceptionally(e);
-        }
-        final CompletableFuture<Object> response = connection.request(Frame.ASK, wireName, payload);
+        final CompletableFuture<Object> response = new CompletableFuture<>();
+        // as with Pekko, the time to serialize the arguments counts against the timeout
         service.timeoutAfter(response, timeout, address);
+        final Connection connection = transport.connection(url);
+        connection.sequenced(
+                wireName,
+                () -> serialize(message),
+                (payload, failure) -> {
+                    if (response.isDone()) {
+                        return;
+                    }
+                    if (failure == null) {
+                        try {
+                            checkOutboundLimit(connection, payload.length);
+                        } catch (RpcException e) {
+                            failure = e;
+                        }
+                    }
+                    if (failure != null) {
+                        final Throwable cause = failure;
+                        service.runDetached(() -> response.completeExceptionally(cause));
+                    } else {
+                        connection.request(Frame.ASK, wireName, payload, response);
+                    }
+                });
         return response;
     }
 

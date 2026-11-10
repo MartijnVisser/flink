@@ -57,6 +57,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -233,7 +234,7 @@ final class Transport {
     }
 
     /** Asks the remote service whether it has the endpoint and whether it supports the gateway. */
-    CompletableFuture<Long> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
+    CompletableFuture<String> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeInt(NettyRpcService.VERSION);
@@ -241,8 +242,8 @@ final class Transport {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
-        final CompletableFuture<Object> response =
-                connection(url).request(Frame.CONNECT, url.endpointName, bytes.toByteArray());
+        final CompletableFuture<Object> response = new CompletableFuture<>();
+        connection(url).request(Frame.CONNECT, url.endpointName, bytes.toByteArray(), response);
         service.timeoutAfter(response, configuration.askTimeout, address);
         return response.handle(
                 (incarnation, failure) -> {
@@ -256,18 +257,35 @@ final class Transport {
                                                 address),
                                         failure));
                     }
-                    return java.nio.ByteBuffer.wrap((byte[]) incarnation).getLong();
+                    // the name of the endpoint, which differs from the requested one for
+                    // wildcard names, followed by its incarnation
+                    return new String((byte[]) incarnation, StandardCharsets.UTF_8);
                 });
     }
 
+    private static final long SHUTDOWN_DRAIN_SECONDS = 5L;
+
     CompletableFuture<Void> close() {
         final CompletableFuture<Void> closed = new CompletableFuture<>();
-        channels.close()
-                .addListener(
-                        ignored ->
-                                eventLoopGroup
-                                        .shutdownGracefully(0, 1, TimeUnit.SECONDS)
-                                        .addListener(alsoIgnored -> closed.complete(null)));
+        // calls made before the close are sent, unless their serialization takes too long
+        final CompletableFuture<?>[] drained =
+                connections.values().stream()
+                        .map(Connection::drained)
+                        .toArray(CompletableFuture<?>[]::new);
+        CompletableFuture.allOf(drained)
+                .orTimeout(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS)
+                .whenComplete(
+                        (drainedIgnored, drainFailure) ->
+                                channels.close()
+                                        .addListener(
+                                                ignored ->
+                                                        eventLoopGroup
+                                                                .shutdownGracefully(
+                                                                        0, 1, TimeUnit.SECONDS)
+                                                                .addListener(
+                                                                        alsoIgnored ->
+                                                                                closed.complete(
+                                                                                        null))));
         return closed;
     }
 
@@ -479,9 +497,7 @@ final class Transport {
                                 Frame.CONNECT_OK,
                                 frame.id,
                                 "",
-                                java.nio.ByteBuffer.allocate(Long.BYTES)
-                                        .putLong(actor.getIncarnation())
-                                        .array()));
+                                actor.getWireName().getBytes(StandardCharsets.UTF_8)));
             }
         }
 

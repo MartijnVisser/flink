@@ -25,10 +25,14 @@ import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFutureListener;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 
 /**
  * The outgoing connection to one remote RPC service. Requests are written in the order they are
@@ -41,6 +45,12 @@ final class Connection {
     private final String remoteHostPort;
     private final Map<Long, CompletableFuture<Object>> pending = new ConcurrentHashMap<>();
     private final AtomicLong nextId = new AtomicLong();
+
+    /** Calls per endpoint which are being serialized or wait for an earlier call. */
+    private final Map<String, ArrayDeque<Slot>> outbound = new HashMap<>();
+
+    @Nullable private CompletableFuture<Void> drained;
+
     private final AtomicLong outboundBytes = new AtomicLong();
     private volatile ChannelFuture channelFuture;
     private volatile boolean closed;
@@ -70,13 +80,76 @@ final class Connection {
         return pending.size();
     }
 
-    CompletableFuture<Object> request(byte type, String endpointName, byte[] payload) {
+    /** Sends a request whose answer completes the given future. */
+    void request(
+            byte type, String endpointName, byte[] payload, CompletableFuture<Object> response) {
         final long id = nextId.incrementAndGet();
-        final CompletableFuture<Object> response = new CompletableFuture<>();
         pending.put(id, response);
         response.whenComplete((ignored, failure) -> pending.remove(id));
         send(new Frame(type, id, endpointName, payload), response);
-        return response;
+    }
+
+    /**
+     * Serializes a call outside of the caller's thread and hands the result to the sender. The
+     * senders of one endpoint run in the order of the calls to this method, so a call that
+     * serializes slowly holds back later calls to its endpoint, but not calls to other endpoints.
+     */
+    void sequenced(
+            String endpointName,
+            Callable<byte[]> serializer,
+            BiConsumer<byte[], Throwable> sender) {
+        final Slot slot = new Slot(sender);
+        synchronized (outbound) {
+            outbound.computeIfAbsent(endpointName, ignored -> new ArrayDeque<>()).add(slot);
+        }
+        service.runDetached(
+                () -> {
+                    try {
+                        slot.payload = serializer.call();
+                    } catch (Throwable t) {
+                        slot.failure = t;
+                    }
+                    synchronized (outbound) {
+                        slot.ready = true;
+                        final ArrayDeque<Slot> queue = outbound.get(endpointName);
+                        Slot head;
+                        while ((head = queue.peek()) != null && head.ready) {
+                            queue.poll();
+                            head.sender.accept(head.payload, head.failure);
+                        }
+                        if (queue.isEmpty()) {
+                            outbound.remove(endpointName);
+                            if (outbound.isEmpty() && drained != null) {
+                                drained.complete(null);
+                                drained = null;
+                            }
+                        }
+                    }
+                });
+    }
+
+    /** Completes once no call is being serialized or waits for an earlier call. */
+    CompletableFuture<Void> drained() {
+        synchronized (outbound) {
+            if (outbound.isEmpty()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (drained == null) {
+                drained = new CompletableFuture<>();
+            }
+            return drained;
+        }
+    }
+
+    private static final class Slot {
+        private final BiConsumer<byte[], Throwable> sender;
+        private byte[] payload;
+        private Throwable failure;
+        private boolean ready;
+
+        private Slot(BiConsumer<byte[], Throwable> sender) {
+            this.sender = sender;
+        }
     }
 
     void send(Frame frame, @Nullable CompletableFuture<Object> response) {

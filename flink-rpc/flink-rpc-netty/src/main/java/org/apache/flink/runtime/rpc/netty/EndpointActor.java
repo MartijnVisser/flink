@@ -119,6 +119,11 @@ final class EndpointActor {
         return incarnation;
     }
 
+    /** The name remote gateways send: the endpoint id and the incarnation. */
+    String getWireName() {
+        return endpoint.getEndpointId() + '#' + Long.toHexString(incarnation);
+    }
+
     String getAddress() {
         return address;
     }

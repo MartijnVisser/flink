@@ -18,6 +18,7 @@
 
 package org.apache.flink.runtime.rpc.netty;
 
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.runtime.rpc.FencedRpcEndpoint;
 import org.apache.flink.runtime.rpc.FencedRpcGateway;
 import org.apache.flink.runtime.rpc.RpcEndpoint;
@@ -150,6 +151,15 @@ public class NettyRpcService implements RpcService {
 
     @Nullable
     EndpointActor lookup(String endpointName) {
+        if (endpointName.endsWith("*")) {
+            // RpcServiceUtils#createWildcardName: any endpoint whose name starts with the prefix
+            final String prefix = endpointName.substring(0, endpointName.length() - 1);
+            return endpoints.entrySet().stream()
+                    .filter(entry -> entry.getKey().startsWith(prefix))
+                    .min(Map.Entry.comparingByKey())
+                    .map(Map.Entry::getValue)
+                    .orElse(null);
+        }
         return endpoints.get(endpointName);
     }
 
@@ -284,7 +294,9 @@ public class NettyRpcService implements RpcService {
             return FutureUtils.completedExceptionally(connectionException(address, e));
         }
 
-        final CompletableFuture<RpcTarget> targetFuture;
+        // the target and the address of the endpoint, which differs from the requested address
+        // for wildcard names
+        final CompletableFuture<Tuple2<RpcTarget, String>> targetFuture;
         final String hostname;
         if (url.hostPort == null || url.hostPort.equals(hostPort)) {
             hostname = this.address.isEmpty() ? "localhost" : this.address;
@@ -303,7 +315,11 @@ public class NettyRpcService implements RpcService {
                                                             "The rpc endpoint does not support the gateway %s.",
                                                             clazz.getSimpleName())));
                                 }
-                                return new LocalTarget(this, actor);
+                                return Tuple2.of(
+                                        new LocalTarget(this, actor),
+                                        url.endpointName.endsWith("*")
+                                                ? actor.getAddress()
+                                                : address);
                             },
                             dispatcher);
         } else if (transport == null) {
@@ -317,15 +333,23 @@ public class NettyRpcService implements RpcService {
                     transport
                             .handshake(url, clazz, address)
                             .thenApply(
-                                    incarnation ->
-                                            new RemoteTarget(
-                                                    this,
-                                                    transport,
-                                                    url,
-                                                    address,
-                                                    url.endpointName
-                                                            + '#'
-                                                            + Long.toHexString(incarnation)));
+                                    wireName -> {
+                                        final String endpointName =
+                                                wireName.substring(0, wireName.lastIndexOf('#'));
+                                        final String endpointAddress =
+                                                endpointName.equals(url.endpointName)
+                                                        ? address
+                                                        : NettyRpcUrl.format(
+                                                                url.hostPort, endpointName);
+                                        return Tuple2.of(
+                                                new RemoteTarget(
+                                                        this,
+                                                        transport,
+                                                        url,
+                                                        endpointAddress,
+                                                        wireName),
+                                                endpointAddress);
+                                    });
         }
 
         final CompletableFuture<C> gatewayFuture =
@@ -336,9 +360,9 @@ public class NettyRpcService implements RpcService {
                                                 getClass().getClassLoader(),
                                                 new Class<?>[] {clazz},
                                                 new NettyInvocationHandler(
-                                                        address,
+                                                        target.f1,
                                                         hostname,
-                                                        target,
+                                                        target.f0,
                                                         configuration,
                                                         flinkClassLoader,
                                                         null,
