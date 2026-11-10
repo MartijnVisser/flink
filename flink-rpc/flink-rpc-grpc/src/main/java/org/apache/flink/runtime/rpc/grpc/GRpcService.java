@@ -19,6 +19,7 @@
 package org.apache.flink.runtime.rpc.grpc;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.runtime.concurrent.ClassLoadingUtils;
 import org.apache.flink.runtime.net.SSLUtils;
@@ -185,7 +186,7 @@ public class GRpcService implements RpcService, BindableService {
                         .addService(service)
                         .withOption(ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true))
                         .sslContext(sslContext)
-                        .maxInboundMessageSize(1024 * 1024 * 128) // 128 mb
+                        .maxInboundMessageSize(getMaximumMessageSizeInBytes(configuration))
                         .build()
                         .start();
             } catch (IOException e) {
@@ -196,6 +197,14 @@ public class GRpcService implements RpcService, BindableService {
             }
         }
         throw new BindException("Could not start RPC server on any port.");
+    }
+
+    /** Returns the maximum size of a single message, as configured by the frame size option. */
+    static int getMaximumMessageSizeInBytes(Configuration configuration) {
+        return (int)
+                Math.min(
+                        Integer.MAX_VALUE,
+                        MemorySize.parse(configuration.get(RpcOptions.FRAMESIZE)).getBytes());
     }
 
     @Override
@@ -276,7 +285,10 @@ public class GRpcService implements RpcService, BindableService {
             NettyChannelBuilder nettyChannelBuilder =
                     NettyChannelBuilder.forTarget(address)
                             .sslContext(sslContext)
-                            .maxInboundMessageSize(1024 * 1024 * 128) // 128 mb
+                            .maxInboundMessageSize(getMaximumMessageSizeInBytes(configuration))
+                            .withOption(
+                                    ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                                    (int) configuration.get(RpcOptions.TCP_TIMEOUT).toMillis())
                             .withOption(
                                     ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true));
             if (sslContext == null) {

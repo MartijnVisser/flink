@@ -22,6 +22,7 @@ import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.IllegalConfigurationException;
+import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.configuration.SecurityOptions;
 import org.apache.flink.util.StringUtils;
 
@@ -194,7 +195,7 @@ public class SSLUtils {
             Configuration config, boolean clientMode, SslProvider provider) throws Exception {
         checkNotNull(config, "config");
 
-        if (!SecurityOptions.isInternalSSLEnabled(config)) {
+        if (!config.get(RpcOptions.SSL_ENABLED) || !SecurityOptions.isInternalSSLEnabled(config)) {
             return null;
         }
 

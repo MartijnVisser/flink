@@ -80,7 +80,7 @@ public class GRpcSystem implements RpcSystem {
 
     @Override
     public long getMaximumMessageSizeInBytes(Configuration config) {
-        return Long.MAX_VALUE;
+        return GRpcService.getMaximumMessageSizeInBytes(config);
     }
 
     private static class GRpcServiceBuilder implements RpcServiceBuilder {
