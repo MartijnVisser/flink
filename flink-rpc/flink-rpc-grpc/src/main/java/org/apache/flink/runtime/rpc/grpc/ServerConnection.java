@@ -45,14 +45,22 @@ final class ServerConnection extends ServerCall.Listener<Frame> {
 
     private final GRpcService service;
     private final ServerCall<Frame, Frame> call;
+
+    /**
+     * Messages are requested in batches: asking the transport for every single message costs a
+     * hand-over between the call executor and the event loop per message.
+     */
+    private static final int REQUEST_BATCH = 8;
+
     private final Object sendLock = new Object();
     private boolean closed;
+    private int consumedSinceRequest;
 
     ServerConnection(GRpcService service, ServerCall<Frame, Frame> call) {
         this.service = service;
         this.call = call;
         this.call.sendHeaders(new Metadata());
-        this.call.request(1);
+        this.call.request(2 * REQUEST_BATCH);
     }
 
     @Override
@@ -79,7 +87,10 @@ final class ServerConnection extends ServerCall.Listener<Frame> {
                 LOG.error("Dropping a fire-and-forget call.", failure);
             }
         }
-        call.request(1);
+        if (++consumedSinceRequest == REQUEST_BATCH) {
+            consumedSinceRequest = 0;
+            call.request(REQUEST_BATCH);
+        }
     }
 
     private void handle(Frame frame, @Nullable BiConsumer<Object, Throwable> responder)
