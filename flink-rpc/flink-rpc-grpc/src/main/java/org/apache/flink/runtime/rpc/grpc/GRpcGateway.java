@@ -19,89 +19,89 @@
 package org.apache.flink.runtime.rpc.grpc;
 
 import org.apache.flink.configuration.RpcOptions;
-import org.apache.flink.runtime.concurrent.ClassLoadingUtils;
 import org.apache.flink.runtime.rpc.FencedRpcGateway;
 import org.apache.flink.runtime.rpc.Local;
 import org.apache.flink.runtime.rpc.RpcGateway;
 import org.apache.flink.runtime.rpc.RpcGatewayUtils;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
-import org.apache.flink.runtime.rpc.grpc.connection.Connection;
+import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
+import org.apache.flink.runtime.rpc.messages.LocalFencedMessage;
+import org.apache.flink.runtime.rpc.messages.LocalRpcInvocation;
+import org.apache.flink.runtime.rpc.messages.RemoteFencedMessage;
 import org.apache.flink.runtime.rpc.messages.RemoteRpcInvocation;
 import org.apache.flink.runtime.rpc.messages.RpcInvocation;
-import org.apache.flink.runtime.rpc.messages.Type;
-import org.apache.flink.runtime.rpc.messages.grpc.Request;
-import org.apache.flink.util.AutoCloseableAsync;
 import org.apache.flink.util.ExceptionUtils;
-import org.apache.flink.util.SerializedThrowable;
-import org.apache.flink.util.concurrent.FutureUtils;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.apache.flink.util.InstantiationUtil;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
+import java.io.IOException;
 import java.io.Serializable;
-import java.lang.annotation.Annotation;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+
+import static org.apache.flink.runtime.concurrent.ClassLoadingUtils.guardCompletionWithContextClassLoader;
 
 /**
- * A gRPC-based {@link RpcGateway}. Submits requests against a {@link GRpcService} and processes the
- * responses.
- *
- * <p>Fencing is always used, with a sentinel value if no fencing token was provided by Flink.
+ * A gRPC-based {@link RpcGateway}. Turns calls on a gateway proxy into messages to a {@link
+ * Target}: methods returning void are sent without a response, all others are asks that fail after
+ * the call's timeout.
  */
-public class GRpcGateway<F extends Serializable>
-        implements RpcGateway, InvocationHandler, FencedRpcGateway<F> {
+public class GRpcGateway implements RpcGateway, InvocationHandler {
 
-    private static final Logger LOG = LoggerFactory.getLogger(GRpcGateway.class);
+    /** Where a gateway sends its messages: an endpoint of the same RPC service, or a remote one. */
+    interface Target {
+        boolean isLocal();
 
-    @Nullable private final F fencingToken;
+        void tell(Object message);
+
+        /**
+         * The future completes with the response, which is a {@link GRpcServer.SerializedResult} if
+         * the target is remote or {@code serializeResult} is set.
+         */
+        CompletableFuture<Object> ask(Object message, boolean serializeResult);
+    }
+
     private final String address;
     private final String hostname;
+    private final Target target;
 
-    private final String endpointId;
-    private final boolean captureAskCallStack;
+    /** Set for gateways to fenced endpoints; every message then carries the token. */
+    @Nullable private final Supplier<? extends Serializable> fencingTokenSupplier;
+
     private final Duration timeout;
-
-    protected final boolean forceRpcInvocationSerialization;
-
+    private final boolean forceRpcInvocationSerialization;
+    private final boolean captureAskCallStack;
     private final ClassLoader flinkClassLoader;
 
-    private final Connection connection;
-    private final AtomicLong atomicLong;
-
-    public GRpcGateway(
-            @Nullable F fencingToken,
+    GRpcGateway(
             String address,
             String hostname,
-            String endpointId,
-            boolean captureAskCallStack,
+            Target target,
+            @Nullable Supplier<? extends Serializable> fencingTokenSupplier,
             Duration timeout,
             boolean forceRpcInvocationSerialization,
-            ClassLoader flinkClassLoader,
-            Connection connection,
-            AtomicLong atomicLong) {
-        this.fencingToken = fencingToken;
+            boolean captureAskCallStack,
+            ClassLoader flinkClassLoader) {
         this.address = address;
         this.hostname = hostname;
-        this.endpointId = endpointId;
-        this.captureAskCallStack = captureAskCallStack;
+        this.target = target;
+        this.fencingTokenSupplier = fencingTokenSupplier;
         this.timeout = timeout;
         this.forceRpcInvocationSerialization = forceRpcInvocationSerialization;
+        this.captureAskCallStack = captureAskCallStack;
         this.flinkClassLoader = flinkClassLoader;
-        this.connection = connection;
-        this.atomicLong = atomicLong;
     }
 
     @Override
@@ -116,27 +116,25 @@ public class GRpcGateway<F extends Serializable>
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        Class<?> declaringClass = method.getDeclaringClass();
+        final Class<?> declaringClass = method.getDeclaringClass();
 
-        Object result;
-
-        if (declaringClass.equals(FencedRpcGateway.class) && fencingToken == null) {
-            throw new UnsupportedOperationException(
-                    "This gateway was retrieved without a fencing token and does not support FencedRpcGateway#"
-                            + method.getName()
-                            + ".");
-        } else if (declaringClass.equals(Object.class)
-                || declaringClass.equals(RpcGateway.class)
-                || declaringClass.equals(FencedRpcGateway.class)
-                || declaringClass.equals(AutoCloseableAsync.class)
-                || declaringClass.equals(AutoCloseable.class)
-                || declaringClass.equals(Closeable.class)) {
-            result = method.invoke(this, args);
+        if (declaringClass.equals(FencedRpcGateway.class)) {
+            if (fencingTokenSupplier == null) {
+                throw new UnsupportedOperationException(
+                        "This gateway was retrieved without a fencing token and does not support FencedRpcGateway#"
+                                + method.getName()
+                                + ".");
+            }
+            return fencingTokenSupplier.get();
+        } else if (declaringClass.equals(Object.class) || declaringClass.equals(RpcGateway.class)) {
+            try {
+                return method.invoke(this, args);
+            } catch (InvocationTargetException e) {
+                throw e.getTargetException();
+            }
         } else {
-            result = invokeRpc(method, args);
+            return invokeRpc(method, args);
         }
-
-        return result;
     }
 
     /**
@@ -150,172 +148,130 @@ public class GRpcGateway<F extends Serializable>
      * @throws Exception if the RPC invocation fails
      */
     private Object invokeRpc(Method method, Object[] args) throws Exception {
-        String methodName = method.getName();
-        Class<?>[] parameterTypes = method.getParameterTypes();
-        final boolean isLocalRpcInvocation = method.getAnnotation(Local.class) != null;
-        Annotation[][] parameterAnnotations = method.getParameterAnnotations();
-        Duration futureTimeout =
-                RpcGatewayUtils.extractRpcTimeout(parameterAnnotations, args, timeout);
+        final String methodName = method.getName();
+        final Class<?>[] parameterTypes = method.getParameterTypes();
+        final String declaringClassName = method.getDeclaringClass().getSimpleName();
+        final Duration futureTimeout =
+                RpcGatewayUtils.extractRpcTimeout(method.getParameterAnnotations(), args, timeout);
+        final boolean byReference =
+                target.isLocal()
+                        && (!forceRpcInvocationSerialization
+                                || method.getAnnotation(Local.class) != null);
 
-        if (isLocalRpcInvocation) {
-            throw new RuntimeException("Local RPCs are not supported.");
-        }
-
-        final RemoteRpcInvocation rpcInvocation =
-                new RemoteRpcInvocation(
-                        method.getDeclaringClass().getSimpleName(),
-                        methodName,
-                        parameterTypes,
-                        args);
-
-        Class<?> returnType = method.getReturnType();
-
-        final Object result;
-
-        if (Objects.equals(returnType, Void.TYPE)) {
-            tell(rpcInvocation);
-
-            result = null;
+        final RpcInvocation rpcInvocation;
+        if (byReference) {
+            rpcInvocation =
+                    new LocalRpcInvocation(declaringClassName, methodName, parameterTypes, args);
         } else {
-            // Capture the call stack. It is significantly faster to do that via an exception than
-            // via Thread.getStackTrace(), because exceptions lazily initialize the stack trace,
-            // initially only
-            // capture a lightweight native pointer, and convert that into the stack trace lazily
-            // when needed.
-            final Throwable callStackCapture = captureAskCallStack ? new Throwable() : null;
-
-            // execute an asynchronous call
-            final CompletableFuture<?> resultFuture = ask(rpcInvocation, futureTimeout);
-
-            final CompletableFuture<Object> completableFuture = new CompletableFuture<>();
-            resultFuture.whenComplete(
-                    (resultValue, failure) -> {
-                        if (failure != null) {
-                            completableFuture.completeExceptionally(
-                                    resolveTimeoutException(
-                                            ExceptionUtils.stripCompletionException(failure),
-                                            callStackCapture,
-                                            address,
-                                            rpcInvocation));
-                        } else {
-                            if (resultValue instanceof SerializedThrowable) {
-                                completableFuture.completeExceptionally(
-                                        ((SerializedThrowable) resultValue)
-                                                .deserializeError(flinkClassLoader));
-                            } else {
-                                completableFuture.complete(resultValue);
-                            }
-                        }
-                    });
-
-            if (Objects.equals(returnType, CompletableFuture.class)) {
-                result = completableFuture;
-            } else {
-                try {
-                    result = completableFuture.get(futureTimeout.toMillis(), TimeUnit.MILLISECONDS);
-                } catch (ExecutionException ee) {
-                    throw new RpcException(
-                            "Failure while obtaining synchronous RPC result.",
-                            ExceptionUtils.stripExecutionException(ee));
-                }
-            }
+            final RemoteRpcInvocation remoteRpcInvocation =
+                    new RemoteRpcInvocation(declaringClassName, methodName, parameterTypes, args);
+            // a local endpoint gets a copy when serialization is forced
+            rpcInvocation = target.isLocal() ? copy(remoteRpcInvocation) : remoteRpcInvocation;
         }
 
-        return result;
+        if (Objects.equals(method.getReturnType(), Void.TYPE)) {
+            target.tell(fence(rpcInvocation));
+            return null;
+        }
+
+        // Capture the call stack. It is significantly faster to do that via an exception than
+        // via Thread.getStackTrace(), because exceptions lazily initialize the stack trace,
+        // initially only capture a lightweight native pointer, and convert that into the stack
+        // trace lazily when needed.
+        final Throwable callStackCapture = captureAskCallStack ? new Throwable() : null;
+
+        final CompletableFuture<Object> completableFuture = new CompletableFuture<>();
+        guardCompletionWithContextClassLoader(
+                        GRpcService.withTimeout(
+                                target.ask(fence(rpcInvocation), !byReference), futureTimeout),
+                        flinkClassLoader)
+                .thenApply(value -> deserializeValueIfNeeded(value, methodName))
+                .whenComplete(
+                        (value, failure) -> {
+                            if (failure != null) {
+                                completableFuture.completeExceptionally(
+                                        resolveTimeoutException(
+                                                ExceptionUtils.stripCompletionException(failure),
+                                                callStackCapture,
+                                                rpcInvocation));
+                            } else {
+                                completableFuture.complete(value);
+                            }
+                        });
+
+        if (Objects.equals(method.getReturnType(), CompletableFuture.class)) {
+            return completableFuture;
+        }
+        try {
+            return completableFuture.get(futureTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException ee) {
+            throw new RpcException(
+                    "Failure while obtaining synchronous RPC result.",
+                    ExceptionUtils.stripExecutionException(ee));
+        }
     }
 
-    // ------------------------------------------------------------------------
-    //  Helper methods
-    // ------------------------------------------------------------------------
-
-    /**
-     * Sends the message to the RPC endpoint.
-     *
-     * @param message to send to the RPC endpoint.
-     */
-    private void tell(RemoteRpcInvocation message) {
-        final long id = atomicLong.getAndIncrement();
-
-        LOG.trace("Sending tell #{} to '{}' (RPC={})", id, address, message);
-
-        ClassLoadingUtils.runWithContextClassLoader(
-                () -> {
-                    connection.tell(new Request(fencingToken, message, endpointId, id, Type.TELL));
-                },
-                flinkClassLoader);
+    private RemoteRpcInvocation copy(RemoteRpcInvocation rpcInvocation) {
+        try {
+            return InstantiationUtil.clone(rpcInvocation, flinkClassLoader);
+        } catch (IOException | ClassNotFoundException e) {
+            throw new RpcRuntimeException(
+                    "Could not serialize " + rpcInvocation + " sent to " + address + '.', e);
+        }
     }
 
-    /**
-     * Sends the message to the RPC endpoint and returns a future containing its response.
-     *
-     * @param message to send to the RPC endpoint
-     * @param timeout time to wait until the response future is failed with a {@link
-     *     TimeoutException}
-     * @return Response future
-     */
-    private CompletableFuture<?> ask(RemoteRpcInvocation message, Duration timeout) {
-        final long id = atomicLong.getAndIncrement();
-
-        LOG.trace("Sending ask #{} to '{}' (RPC={})", id, address, message);
-
-        CompletableFuture<Object> response = new CompletableFuture<>();
-        response.thenAccept(
-                resp -> LOG.trace("Received ask #{} response {} (RPC={})", id, resp, message));
-
-        ClassLoadingUtils.runWithContextClassLoader(
-                () ->
-                        FutureUtils.forward(
-                                connection.ask(
-                                        new Request(
-                                                fencingToken, message, endpointId, id, Type.ASK)),
-                                response),
-                flinkClassLoader);
-
-        return ClassLoadingUtils.guardCompletionWithContextClassLoader(
-                FutureUtils.orTimeout(
-                        response, timeout.toMillis(), TimeUnit.MILLISECONDS, "RPC ask timed out."),
-                flinkClassLoader);
+    private Object fence(Object message) {
+        if (fencingTokenSupplier == null) {
+            return message;
+        } else if (target.isLocal()) {
+            return new LocalFencedMessage<>(fencingTokenSupplier.get(), message);
+        } else {
+            return new RemoteFencedMessage<>(fencingTokenSupplier.get(), (Serializable) message);
+        }
     }
 
-    static Throwable resolveTimeoutException(
+    private Object deserializeValueIfNeeded(Object value, String methodName) {
+        if (!(value instanceof GRpcServer.SerializedResult)) {
+            return value;
+        }
+        try {
+            return InstantiationUtil.deserializeObject(
+                    ((GRpcServer.SerializedResult) value).bytes, flinkClassLoader);
+        } catch (IOException | ClassNotFoundException e) {
+            throw new CompletionException(
+                    new RpcException(
+                            "Could not deserialize the serialized payload of RPC method : "
+                                    + methodName,
+                            e));
+        }
+    }
+
+    private Throwable resolveTimeoutException(
             Throwable exception,
             @Nullable Throwable callStackCapture,
-            String recipient,
             RpcInvocation rpcInvocation) {
-        if (!(exception instanceof TimeoutException)) {
-            return exception;
-        }
-
         final Exception newException;
-
-        if (exception.getClass().isAssignableFrom(RecipientUnreachableException.class)) {
-            newException = (Exception) exception;
-        } else {
+        if (exception instanceof GRpcService.AskTimeoutException) {
             newException =
                     new TimeoutException(
                             String.format(
-                                    "Invocation of [%s] at recipient [%s] timed out. This is usually caused by: 1) Akka failed sending "
-                                            + "the message silently, due to problems like oversized payload or serialization failures. "
-                                            + "In that case, you should find detailed error information in the logs. 2) The recipient needs "
-                                            + "more time for responding, due to problems like slow machines or network jitters. In that case, you can try to increase %s.",
-                                    rpcInvocation,
-                                    recipient,
-                                    RpcOptions.ASK_TIMEOUT_DURATION.key()));
+                                    "Invocation of [%s] at recipient [%s] timed out. This is usually caused by: 1) The recipient "
+                                            + "needs more time for responding, due to problems like slow machines or network jitters. "
+                                            + "In that case, you can try to increase %s. 2) The recipient is not reachable any more "
+                                            + "without the connection having been closed.",
+                                    rpcInvocation, address, RpcOptions.ASK_TIMEOUT_DURATION.key()));
+            newException.initCause(exception);
+        } else if (exception instanceof RecipientUnreachableException) {
+            newException = (RecipientUnreachableException) exception;
+        } else {
+            return exception;
         }
-
-        newException.initCause(exception);
 
         if (callStackCapture != null) {
             // remove the stack frames coming from the proxy interface invocation
             final StackTraceElement[] stackTrace = callStackCapture.getStackTrace();
             newException.setStackTrace(Arrays.copyOfRange(stackTrace, 3, stackTrace.length));
         }
-
         return newException;
-    }
-
-    @Override
-    public F getFencingToken() {
-        return fencingToken;
     }
 }

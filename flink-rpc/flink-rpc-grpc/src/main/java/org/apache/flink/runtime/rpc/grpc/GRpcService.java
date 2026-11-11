@@ -21,7 +21,7 @@ package org.apache.flink.runtime.rpc.grpc;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.RpcOptions;
-import org.apache.flink.runtime.concurrent.ClassLoadingUtils;
+import org.apache.flink.configuration.SecurityOptions;
 import org.apache.flink.runtime.net.SSLUtils;
 import org.apache.flink.runtime.rpc.FencedRpcEndpoint;
 import org.apache.flink.runtime.rpc.FencedRpcGateway;
@@ -29,34 +29,23 @@ import org.apache.flink.runtime.rpc.RpcEndpoint;
 import org.apache.flink.runtime.rpc.RpcGateway;
 import org.apache.flink.runtime.rpc.RpcServer;
 import org.apache.flink.runtime.rpc.RpcService;
+import org.apache.flink.runtime.rpc.RpcUtils;
+import org.apache.flink.runtime.rpc.exceptions.HandshakeException;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
-import org.apache.flink.runtime.rpc.grpc.connection.ClientConnection;
-import org.apache.flink.runtime.rpc.grpc.connection.Connection;
-import org.apache.flink.runtime.rpc.grpc.connection.ServerConnection;
-import org.apache.flink.runtime.rpc.messages.RpcInvocation;
-import org.apache.flink.runtime.rpc.messages.Type;
-import org.apache.flink.runtime.rpc.messages.grpc.Message;
-import org.apache.flink.runtime.rpc.messages.grpc.Request;
-import org.apache.flink.util.Preconditions;
+import org.apache.flink.runtime.rpc.exceptions.RpcException;
+import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
+import org.apache.flink.util.ExceptionUtils;
+import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.concurrent.FutureUtils;
 import org.apache.flink.util.concurrent.ScheduledExecutor;
 import org.apache.flink.util.concurrent.ScheduledExecutorServiceAdapter;
-import org.apache.flink.util.function.BiFunctionWithException;
 
 import io.grpc.BindableService;
-import io.grpc.Channel;
-import io.grpc.ClientCall;
-import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
-import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerCall;
-import io.grpc.ServerCallHandler;
 import io.grpc.ServerServiceDefinition;
-import io.grpc.inprocess.InProcessChannelBuilder;
-import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.Status;
 import io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.NettyServerBuilder;
@@ -71,50 +60,79 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.BindException;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.MalformedURLException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
+
+import static org.apache.flink.runtime.concurrent.ClassLoadingUtils.guardCompletionWithContextClassLoader;
 
 /**
- * A gRPC-based {@link RpcService}. Acts as the main server receiving requests which are then
- * dispatched to the correct {@link RpcEndpoint}.
+ * A gRPC-based {@link RpcService}. Endpoints of the same service talk by reference; remote ones
+ * over one gRPC stream per pair of services and direction, which the service receiving the calls
+ * dispatches to the correct {@link RpcEndpoint}. A service which is only reachable locally opens no
+ * socket.
  */
 public class GRpcService implements RpcService, BindableService {
 
     private static final Logger LOG = LoggerFactory.getLogger(GRpcService.class);
 
-    private final Server server;
-    private final Server localServer;
+    /** How long a closing service waits for its connections to end before it cuts them. */
+    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(5L);
 
-    @Nullable private final String externalAddress;
-    @Nullable private final Integer externalPort;
-    private final AtomicLong atomicLong = new AtomicLong();
+    private static final Status STOPPING =
+            Status.UNAVAILABLE.withDescription("The RPC service is stopping.");
 
-    private final Duration rpcTimeout;
+    /** Marks the timeout of an ask, as opposed to a timeout the called method reports. */
+    static final class AskTimeoutException extends TimeoutException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private final Object lock = new Object();
     private final Configuration configuration;
     private final ScheduledExecutorService executorService;
+    private final ScheduledExecutor scheduledExecutor;
     private final ClassLoader flinkClassLoader;
+    private final Duration rpcTimeout;
     private final boolean captureAskCallStack;
-    private final Map<String, GRpcServer> targets = new ConcurrentHashMap<>();
-    private final GRpcServerSpec serverSpec;
+    private final boolean forceRpcInvocationSerialization;
+    private final long maximumFramesize;
+
+    /** Null for a service that is only reachable from within the process. */
+    @Nullable private final Server server;
+
+    @Nullable private final SslContext clientSslContext;
+    @Nullable private final String externalAddress;
+    private final int port;
+
+    private final Map<String, GRpcServer> endpoints = new ConcurrentHashMap<>();
+    private final Map<String, ClientConnection> connections = new ConcurrentHashMap<>();
+    private final Set<ServerConnection> serverConnections = ConcurrentHashMap.newKeySet();
+
+    /** Connections which ended, until their channels have terminated. */
+    private final Set<ClientConnection> endedConnections = ConcurrentHashMap.newKeySet();
+
+    private final CompletableFuture<Void> terminationFuture = new CompletableFuture<>();
+    private volatile boolean stopped;
+    private volatile boolean serverStopped;
 
     public GRpcService(
             Configuration configuration,
@@ -128,65 +146,80 @@ public class GRpcService implements RpcService, BindableService {
             throws IOException {
         this.configuration = configuration;
         this.executorService = executorService;
+        this.scheduledExecutor = new ScheduledExecutorServiceAdapter(executorService);
         this.flinkClassLoader = flinkClassLoader;
-
         this.externalAddress = externalAddress;
-
         this.rpcTimeout = configuration.get(RpcOptions.ASK_TIMEOUT_DURATION);
         this.captureAskCallStack = configuration.get(RpcOptions.CAPTURE_ASK_CALLSTACK);
+        this.forceRpcInvocationSerialization =
+                RpcOptions.isForceRpcInvocationSerializationEnabled(configuration);
+        this.maximumFramesize = getMaximumMessageSizeInBytes(configuration);
 
-        this.serverSpec = new GRpcServerSpec(flinkClassLoader);
-
-        if (bindPort != null) {
+        if (externalAddress == null) {
+            this.server = null;
+            this.clientSslContext = null;
+            this.port = -1;
+            return;
+        }
+        try {
+            this.clientSslContext = createSslContext(configuration, true);
             this.server =
                     startServerOnOpenPort(
                             bindAddress,
-                            Collections.singleton(bindPort).iterator(),
-                            this,
-                            configuration);
-        } else {
-            this.server =
-                    startServerOnOpenPort(bindAddress, externalPortRange, this, configuration);
+                            bindPort != null
+                                    ? Collections.singleton(bindPort).iterator()
+                                    : externalPortRange);
+        } catch (Throwable t) {
+            executorService.shutdownNow();
+            throw t;
         }
-        this.externalPort =
+        this.port =
                 bindPort != null && externalPortRange.hasNext()
                         ? externalPortRange.next()
                         : this.server.getPort();
-        this.localServer =
-                InProcessServerBuilder.forName(getInternalAddress() + ":" + getPort())
-                        .addService(this)
-                        .build()
-                        .start();
     }
 
-    private static Server startServerOnOpenPort(
-            String bindAddress,
-            Iterator<Integer> bindPorts,
-            BindableService service,
-            Configuration configuration)
-            throws IOException {
-
-        final SslContext sslContext;
+    @Nullable
+    private static SslContext createSslContext(Configuration configuration, boolean clientMode) {
         try {
-            SslContextBuilder nettySslContextBuilder =
-                    SSLUtils.createInternalNettySSLContext(configuration, false);
-            sslContext =
-                    nettySslContextBuilder != null
-                            ? GrpcSslContexts.configure(nettySslContextBuilder).build()
-                            : null;
+            final SslContextBuilder builder =
+                    SSLUtils.createInternalNettySSLContext(configuration, clientMode);
+            if (builder == null) {
+                return null;
+            }
+            GrpcSslContexts.configure(builder);
+            if (configuration.contains(SecurityOptions.SSL_ALGORITHMS)) {
+                // gRPC replaces the cipher suites with its own list for HTTP/2; suites which
+                // were configured explicitly take precedence
+                builder.ciphers(
+                        Arrays.asList(
+                                configuration.get(SecurityOptions.SSL_ALGORITHMS).split(",")));
+            }
+            if (clientMode) {
+                // gRPC enables hostname verification by default; internal certificates do not
+                // carry the hosts' names. gRPC only leaves a non-null algorithm alone, so use
+                // the empty one.
+                builder.endpointIdentificationAlgorithm("");
+            }
+            return builder.build();
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private Server startServerOnOpenPort(String bindAddress, Iterator<Integer> bindPorts)
+            throws IOException {
+        final SslContext sslContext = createSslContext(configuration, false);
 
         while (bindPorts.hasNext()) {
             int bindPort = bindPorts.next();
             try {
-
                 return NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, bindPort))
-                        .addService(service)
+                        .addService(this)
+                        .executor(executorService)
                         .withOption(ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true))
                         .sslContext(sslContext)
-                        .maxInboundMessageSize(getMaximumMessageSizeInBytes(configuration))
+                        .maxInboundMessageSize(maximumInboundMessageSize())
                         .build()
                         .start();
             } catch (IOException e) {
@@ -207,490 +240,503 @@ public class GRpcService implements RpcService, BindableService {
                         MemorySize.parse(configuration.get(RpcOptions.FRAMESIZE)).getBytes());
     }
 
+    /**
+     * The limit gRPC enforces. Senders check the frame size themselves and fail only the call
+     * concerned, because gRPC ends the whole stream when a message exceeds its limit.
+     */
+    private int maximumInboundMessageSize() {
+        return (int) Math.min(Integer.MAX_VALUE, maximumFramesize + Frame.MAX_OVERHEAD);
+    }
+
+    long getMaximumFramesize() {
+        return maximumFramesize;
+    }
+
+    ClassLoader getFlinkClassLoader() {
+        return flinkClassLoader;
+    }
+
+    ScheduledExecutorService getExecutor() {
+        return executorService;
+    }
+
+    /** Runs on the executor, or in the calling thread once the executor has shut down. */
+    void runDetached(Runnable runnable) {
+        try {
+            executorService.execute(runnable);
+        } catch (RejectedExecutionException e) {
+            runnable.run();
+        }
+    }
+
+    /** Fails the future once the timeout has passed; an infinite timeout arms no timer. */
+    static <T> CompletableFuture<T> withTimeout(CompletableFuture<T> future, Duration timeout) {
+        if (timeout.compareTo(RpcUtils.INF_TIMEOUT) < 0 && !future.isDone()) {
+            final CompletableFuture<Void> timer = new CompletableFuture<>();
+            FutureUtils.orTimeout(timer, timeout.toMillis(), TimeUnit.MILLISECONDS, null);
+            timer.whenComplete(
+                    (ignored, timedOut) -> {
+                        if (timedOut != null) {
+                            future.completeExceptionally(new AskTimeoutException());
+                        }
+                    });
+            future.whenComplete((ignored, failure) -> timer.complete(null));
+        }
+        return future;
+    }
+
+    // ------------------------------------------------------------------------
+    //  RpcService
+    // ------------------------------------------------------------------------
+
     @Override
     public String getAddress() {
         return externalAddress != null ? externalAddress : "";
     }
 
-    public String getInternalAddress() {
-        return externalAddress != null
-                ? externalAddress
-                : InetAddress.getLoopbackAddress().getHostAddress();
-    }
-
     @Override
     public int getPort() {
-        return externalPort != null ? externalPort : server.getPort();
+        return port;
     }
 
     @Override
-    @SuppressWarnings("unchecked")
+    public ScheduledExecutor getScheduledExecutor() {
+        return scheduledExecutor;
+    }
+
+    @Override
     public <C extends RpcGateway> C getSelfGateway(Class<C> selfGatewayType, RpcServer rpcServer) {
-        final RpcEndpoint rpcEndpoint = ((GRpcServer) rpcServer).getRpcEndpoint();
-        if (selfGatewayType.isInstance(rpcEndpoint)) {
-            try {
-                return createGateway(
-                                rpcServer.getAddress(),
-                                getFencingTaken(rpcServer),
-                                selfGatewayType,
-                                internalLocalConnect(rpcServer.getAddress()))
-                        .get();
-            } catch (InterruptedException | ExecutionException e) {
-                throw new RuntimeException(e);
-            }
-        } else {
+        final GRpcServer endpoint = (GRpcServer) rpcServer;
+        final RpcEndpoint rpcEndpoint = endpoint.getRpcEndpoint();
+        if (!selfGatewayType.isInstance(rpcEndpoint)) {
             throw new RuntimeException(
                     "RpcEndpoint does not implement the RpcGateway interface of type "
                             + selfGatewayType
                             + '.');
         }
-    }
-
-    private static Serializable getFencingTaken(RpcServer rpcServer) {
-        final RpcEndpoint rpcEndpoint = ((GRpcServer) rpcServer).getRpcEndpoint();
-
-        return rpcEndpoint instanceof FencedRpcEndpoint
-                ? ((FencedRpcEndpoint<?>) rpcEndpoint).getFencingToken()
-                : null;
+        return createGateway(
+                selfGatewayType,
+                endpoint.getAddress(),
+                getAddress(),
+                endpoint,
+                rpcEndpoint instanceof FencedRpcEndpoint
+                        ? ((FencedRpcEndpoint<?>) rpcEndpoint)::getFencingToken
+                        : null);
     }
 
     @Override
     public <C extends RpcGateway> CompletableFuture<C> connect(String address, Class<C> clazz) {
-        return internalConnectAndCreateGateway(address, null, clazz);
+        return connectInternal(address, clazz, null);
     }
 
     @Override
     public <F extends Serializable, C extends FencedRpcGateway<F>> CompletableFuture<C> connect(
             String address, F fencingToken, Class<C> clazz) {
-        return internalConnectAndCreateGateway(
-                address, Preconditions.checkNotNull(fencingToken), clazz);
+        return connectInternal(address, clazz, () -> fencingToken);
     }
 
-    private static Function<String, ManagedChannelBuilder<?>> forNetty(
-            Configuration configuration) {
-
-        final SslContext sslContext;
-        try {
-            SslContextBuilder nettySslContextBuilder =
-                    SSLUtils.createInternalNettySSLContext(configuration, true);
-            sslContext =
-                    nettySslContextBuilder != null
-                            ? GrpcSslContexts.configure(nettySslContextBuilder)
-                                    // gRPC enables hostname verification by default; internal
-                                    // certificates do not carry the hosts' names. gRPC only
-                                    // leaves a non-null algorithm alone, so use the empty one.
-                                    .endpointIdentificationAlgorithm("")
-                                    .build()
-                            : null;
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
-
-        return address -> {
-            NettyChannelBuilder nettyChannelBuilder =
-                    NettyChannelBuilder.forTarget(address)
-                            .sslContext(sslContext)
-                            .maxInboundMessageSize(getMaximumMessageSizeInBytes(configuration))
-                            .withOption(
-                                    ChannelOption.CONNECT_TIMEOUT_MILLIS,
-                                    (int) configuration.get(RpcOptions.TCP_TIMEOUT).toMillis())
-                            .withOption(
-                                    ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true));
-            if (sslContext == null) {
-                // need to explicitly opt-in to use plain text
-                nettyChannelBuilder.usePlaintext();
-            }
-            return nettyChannelBuilder;
-        };
-    }
-
-    private CompletableFuture<Connection> createConnection(
+    private <C> CompletableFuture<C> connectInternal(
             String address,
-            boolean isLocal,
-            Function<String, ManagedChannelBuilder<?>> channelBuilder,
-            Function<Channel, ClientCall<Message<?>, Message<?>>> callFunction) {
-        final String actualAddress = address.substring(0, address.indexOf("@"));
-
-        final String pseudoAddress = actualAddress + (isLocal ? "(local)" : "(remote)");
-
-        final CompletableFuture<Connection> connectionFuture;
-        Connection serverConnection = connectionsAsServer.get(pseudoAddress);
-        if (serverConnection == null) {
-            connectionFuture =
-                    connectionsAsClient.computeIfAbsent(
-                            pseudoAddress,
-                            ignored -> {
-                                final ManagedChannel channel =
-                                        channelBuilder.apply(actualAddress).build();
-
-                                final CompletableFuture<Void> connectFuture =
-                                        new CompletableFuture<>();
-                                waitUntilConnectionEstablished(
-                                        getScheduledExecutor(),
-                                        channel,
-                                        channel.getState(true),
-                                        address,
-                                        connectFuture,
-                                        Duration.ZERO);
-
-                                return connectFuture.thenApply(
-                                        i ->
-                                                new ClientConnection(
-                                                        channel,
-                                                        callFunction.apply(channel),
-                                                        getInternalAddress() + ":" + getPort(),
-                                                        this::handleRpcInvocation,
-                                                        () ->
-                                                                connectionsAsClient.remove(
-                                                                        pseudoAddress)));
-                            });
-        } else {
-            connectionFuture = CompletableFuture.completedFuture(serverConnection);
-        }
-
-        return connectionFuture;
-    }
-
-    private CompletableFuture<Connection> internalConnect(String address) {
-
-        if (!address.contains("@")) {
-            return FutureUtils.completedExceptionally(
-                    new IllegalArgumentException("Invalid address: " + address));
-        }
-        final String actualAddress = address.substring(0, address.indexOf("@"));
-        final String target = address.substring(address.indexOf("@") + 1);
-
-        LOG.debug(
-                "Connect request for {} at rpc service {}; mapped to {}@{}",
-                address,
-                getInternalAddress() + ":" + getPort(),
-                actualAddress,
-                target);
-
-        // check if target runs in this rpc service, and if so use local channel
-        final Function<String, ManagedChannelBuilder<?>> channelBuilder;
-        final Function<Channel, ClientCall<Message<?>, Message<?>>> callFunction;
-        final boolean isLocal;
-        if (!RpcOptions.isForceRpcInvocationSerializationEnabled(configuration)
-                && actualAddress.equals(this.getInternalAddress() + ":" + this.getPort())
-                && resolveTarget(target).isPresent()) {
-            return internalLocalConnect(address);
-        } else {
-            LOG.debug("Creating remote connection");
-            isLocal = false;
-            channelBuilder = forNetty(configuration);
-            callFunction = serverSpec::prepareConnection;
-        }
-
-        return createConnection(address, isLocal, channelBuilder, callFunction);
-    }
-
-    private CompletableFuture<Connection> internalLocalConnect(String address) {
-
-        LOG.debug("Creating local connection");
-
-        // check if target runs in this rpc service, and if so use local channel
-        final Function<String, ManagedChannelBuilder<?>> channelBuilder =
-                InProcessChannelBuilder::forName;
-        final Function<Channel, ClientCall<Message<?>, Message<?>>> callFunction =
-                serverSpec::prepareLocalConnection;
-
-        return createConnection(address, true, channelBuilder, callFunction);
-    }
-
-    private <F extends Serializable, C> CompletableFuture<C> internalConnectAndCreateGateway(
-            String address, @Nullable F fencingToken, Class<C> clazz) {
-
-        final CompletableFuture<Connection> connectionFuture = internalConnect(address);
-
-        return createGateway(address, fencingToken, clazz, connectionFuture);
-    }
-
-    private <F extends Serializable, C> CompletableFuture<C> createGateway(
-            String address,
-            @Nullable F fencingToken,
             Class<C> clazz,
-            CompletableFuture<Connection> connectionFuture) {
+            @Nullable Supplier<? extends Serializable> fencingTokenSupplier) {
+        LOG.debug(
+                "Try to connect to remote RPC endpoint with address {}. Returning a {} gateway.",
+                address,
+                clazz.getName());
+        final GRpcUrl url;
+        try {
+            url = GRpcUrl.parse(address);
+        } catch (MalformedURLException e) {
+            return FutureUtils.completedExceptionally(connectionException(address, e));
+        }
 
-        final String target = address.substring(address.indexOf("@") + 1);
+        if (url.host == null || url.hostPort().equalsIgnoreCase(hostPort())) {
+            try {
+                final GRpcServer endpoint = resolve(url.endpointName);
+                checkGateway(endpoint, clazz);
+                return CompletableFuture.completedFuture(
+                        createGateway(
+                                clazz,
+                                endpoint.getAddress(),
+                                getAddress(),
+                                endpoint,
+                                fencingTokenSupplier));
+            } catch (RpcException e) {
+                return FutureUtils.completedExceptionally(e);
+            }
+        } else if (server == null) {
+            return FutureUtils.completedExceptionally(
+                    connectionException(
+                            address, new RpcException("This RPC service has no network access.")));
+        }
 
-        return ClassLoadingUtils.guardCompletionWithContextClassLoader(
-                connectionFuture.thenApply(
-                        conn -> {
-                            final GRpcGateway<F> invocationHandler =
-                                    new GRpcGateway<>(
-                                            fencingToken,
-                                            address,
-                                            getInternalAddress(),
-                                            target,
-                                            captureAskCallStack,
-                                            rpcTimeout,
-                                            true,
-                                            flinkClassLoader,
-                                            conn,
-                                            atomicLong);
+        final CompletableFuture<C> gatewayFuture =
+                handshake(url, clazz.getName(), true)
+                        .handle(
+                                (wireName, failure) -> {
+                                    if (failure != null) {
+                                        final Throwable cause =
+                                                ExceptionUtils.stripCompletionException(failure);
+                                        throw new CompletionException(
+                                                cause instanceof RpcConnectionException
+                                                        ? cause
+                                                        : connectionException(address, cause));
+                                    }
+                                    final String name =
+                                            wireName.substring(0, wireName.lastIndexOf('#'));
+                                    return createGateway(
+                                            clazz,
+                                            GRpcUrl.format(url.host, url.port, name),
+                                            url.host,
+                                            new RemoteTarget(url, wireName),
+                                            fencingTokenSupplier);
+                                });
+        return guardCompletionWithContextClassLoader(gatewayFuture, flinkClassLoader);
+    }
 
-                            return createProxy(clazz, invocationHandler);
-                        }),
-                flinkClassLoader);
+    private static RpcConnectionException connectionException(String address, Throwable cause) {
+        return new RpcConnectionException(
+                String.format("Could not connect to rpc endpoint under address %s.", address),
+                cause);
     }
 
     @SuppressWarnings("unchecked")
-    private <C> C createProxy(Class<?> clazz, InvocationHandler invocationHandler) {
-        return (C)
-                Proxy.newProxyInstance(flinkClassLoader, new Class<?>[] {clazz}, invocationHandler);
-    }
-
-    private static void waitUntilConnectionEstablished(
-            ScheduledExecutor scheduledExecutor,
-            ManagedChannel channel,
-            ConnectivityState state,
+    private <C> C createGateway(
+            Class<C> clazz,
             String address,
-            CompletableFuture<Void> connectFuture,
-            Duration delay) {
-        if (channel.getState(true) == ConnectivityState.READY) {
-            connectFuture.complete(null);
-            return;
-        }
-        scheduledExecutor.schedule(
-                () ->
-                        channel.notifyWhenStateChanged(
-                                state,
-                                () -> {
-                                    switch (channel.getState(true)) {
-                                        case READY:
-                                            connectFuture.complete(null);
-                                            break;
-                                        case TRANSIENT_FAILURE:
-                                            channel.shutdownNow();
-                                            connectFuture.completeExceptionally(
-                                                    new RpcConnectionException(
-                                                            "Failed to connect to " + address));
-                                            break;
-                                        case SHUTDOWN:
-                                            connectFuture.completeExceptionally(
-                                                    new RpcConnectionException(
-                                                            "Channel was shut down unexpectedly."));
-                                            break;
-                                        case IDLE:
-                                        case CONNECTING:
-                                            waitUntilConnectionEstablished(
-                                                    scheduledExecutor,
-                                                    channel,
-                                                    state,
-                                                    address,
-                                                    connectFuture,
-                                                    Duration.ofMillis(50));
-                                    }
-                                }),
-                delay.toMillis(),
-                TimeUnit.MILLISECONDS);
+            String hostname,
+            GRpcGateway.Target target,
+            @Nullable Supplier<? extends Serializable> fencingTokenSupplier) {
+        return (C)
+                Proxy.newProxyInstance(
+                        clazz.getClassLoader(),
+                        new Class<?>[] {clazz},
+                        new GRpcGateway(
+                                address,
+                                hostname,
+                                target,
+                                fencingTokenSupplier,
+                                rpcTimeout,
+                                forceRpcInvocationSerialization,
+                                captureAskCallStack,
+                                flinkClassLoader));
     }
 
     @Override
     public <C extends RpcEndpoint & RpcGateway> RpcServer startServer(
             C rpcEndpoint, Map<String, String> loggingContext) {
         final String endpointAddress =
-                getInternalAddress() + ":" + getPort() + "@" + rpcEndpoint.getEndpointId();
-        LOG.info("Starting RPC server {}.", endpointAddress);
-        try {
-            GRpcServer gRpcServer =
-                    new GRpcServer(
-                            endpointAddress,
-                            getInternalAddress(),
-                            rpcEndpoint,
-                            flinkClassLoader,
-                            loggingContext);
-            targets.put(rpcEndpoint.getEndpointId(), gRpcServer);
-            return gRpcServer;
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+                GRpcUrl.format(externalAddress, port, rpcEndpoint.getEndpointId());
+        final GRpcServer endpoint =
+                new GRpcServer(rpcEndpoint, this, endpointAddress, loggingContext);
+        synchronized (lock) {
+            if (stopped) {
+                throw new IllegalStateException("RpcService is stopped");
+            }
+            if (endpoints.putIfAbsent(rpcEndpoint.getEndpointId(), endpoint) != null) {
+                throw new RpcRuntimeException(
+                        String.format(
+                                "Could not create the RPC endpoint %s: the name is not unique.",
+                                rpcEndpoint.getEndpointId()));
+            }
         }
+        LOG.info(
+                "Starting RPC endpoint for {} at {} .",
+                rpcEndpoint.getClass().getName(),
+                endpointAddress);
+        return endpoint;
     }
 
     @Override
     public void stopServer(RpcServer server) {
-        if (shutdownComplete.get()) {
-            return;
+        ((GRpcServer) server).control(GRpcServer.Control.TERMINATE);
+    }
+
+    // ------------------------------------------------------------------------
+    //  Endpoints
+    // ------------------------------------------------------------------------
+
+    private String hostPort() {
+        return GRpcUrl.hostPort(externalAddress, port);
+    }
+
+    void unregister(GRpcServer endpoint) {
+        endpoints.remove(endpoint.getEndpointId(), endpoint);
+    }
+
+    /** Finds an endpoint by its name; a name which ends with {@code *} matches a prefix. */
+    private GRpcServer resolve(String name) throws RpcConnectionException {
+        GRpcServer endpoint = endpoints.get(name);
+        if (endpoint == null && name.endsWith("*")) {
+            final String prefix = name.substring(0, name.length() - 1);
+            endpoint =
+                    endpoints.values().stream()
+                            .filter(candidate -> candidate.getEndpointId().startsWith(prefix))
+                            .findFirst()
+                            .orElse(null);
         }
-        LOG.info("Stopping RPC server {}.", server.getAddress());
-        GRpcServer grpcServer = (GRpcServer) server;
-        server.getTerminationFuture()
-                .thenRun(() -> targets.remove(grpcServer.getEndpointId()))
-                .thenRun(() -> LOG.info("Stopped RPC server {}.", server.getAddress()));
-        internalLocalConnect(server.getAddress())
-                .thenAccept(
-                        connection ->
-                                connection.tell(
-                                        new Request(
-                                                getFencingTaken(server),
-                                                null,
-                                                grpcServer.getEndpointId(),
-                                                -1,
-                                                Type.TELL)));
-    }
-
-    private final AtomicBoolean shutdownComplete = new AtomicBoolean(false);
-    private final AtomicReference<CompletableFuture<Void>> terminationFuture =
-            new AtomicReference<>();
-
-    @Override
-    public CompletableFuture<Void> closeAsync() {
-        if (terminationFuture.compareAndSet(null, new CompletableFuture<>())) {
-            final CompletableFuture<Void> shutdownStart = new CompletableFuture<>();
-
-            FutureUtils.forward(
-                    shutdownStart
-                            .thenCompose(
-                                    ignored ->
-                                            FutureUtils.waitForAll(
-                                                    targets.values().stream()
-                                                            .map(
-                                                                    server -> {
-                                                                        stopServer(server);
-                                                                        return server
-                                                                                .getTerminationFuture();
-                                                                    })
-                                                            .collect(Collectors.toList())))
-                            .thenCompose(
-                                    ignored -> {
-                                        FutureUtils.ConjunctFuture<Void> voidConjunctFuture =
-                                                FutureUtils.completeAll(
-                                                        connectionsAsClient.values().stream()
-                                                                .filter(f -> f.isDone())
-                                                                .map(
-                                                                        x ->
-                                                                                x.thenAccept(
-                                                                                                Connection
-                                                                                                        ::close)
-                                                                                        .handle(
-                                                                                                (v,
-                                                                                                        e) ->
-                                                                                                        null))
-                                                                .collect(Collectors.toList()));
-                                        connectionsAsServer.values().forEach(Connection::close);
-                                        server.shutdown();
-                                        localServer.shutdown();
-                                        return voidConjunctFuture;
-                                    })
-                            .thenRunAsync(
-                                    () -> {
-                                        LOG.debug(
-                                                "IsCurrentThreadInterrupted:"
-                                                        + Thread.currentThread().isInterrupted());
-                                        LOG.debug("Closing channels");
-                                        awaitShutdown(
-                                                server::awaitTermination, server::isTerminated);
-                                        if (!server.isTerminated()) {
-                                            LOG.debug("server did not terminate in time.");
-                                            server.shutdownNow();
-                                        }
-                                        awaitShutdown(
-                                                localServer::awaitTermination,
-                                                localServer::isTerminated);
-                                        LOG.debug(
-                                                "Closed channels {}",
-                                                Thread.currentThread().isInterrupted());
-                                    },
-                                    executorService)
-                            .thenRun(targets::clear)
-                            .thenRun(executorService::shutdown)
-                            .thenRun(() -> shutdownComplete.set(true)),
-                    terminationFuture.get());
-
-            shutdownStart.complete(null);
+        if (endpoint == null) {
+            throw new RpcConnectionException(
+                    String.format(
+                            "Could not connect to rpc endpoint under address %s: no such endpoint.",
+                            GRpcUrl.format(externalAddress, port, name)));
         }
-        return terminationFuture.get();
+        return endpoint;
     }
 
-    public static void awaitShutdown(
-            BiFunctionWithException<Long, TimeUnit, Boolean, InterruptedException> value,
-            Supplier<Boolean> terminatedCheck) {
-        LOG.debug("Thread {} closing resource.", Thread.currentThread());
-        try {
-            value.apply(10L, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            LOG.info("Thread {} interrupted.", Thread.currentThread(), e);
-            Thread.currentThread().interrupt();
-        }
-        if (!terminatedCheck.get()) {
-            LOG.debug("Channel did not shut down.");
-        }
-    }
-
-    @Override
-    public ScheduledExecutor getScheduledExecutor() {
-        return new ScheduledExecutorServiceAdapter(executorService);
-    }
-
-    @Override
-    public ServerServiceDefinition bindService() {
-        return serverSpec.createService("Server", new Handler());
-    }
-
-    private final Map<String, CompletableFuture<Connection>> connectionsAsClient =
-            new ConcurrentHashMap<>();
-    private final Map<String, Connection> connectionsAsServer = new ConcurrentHashMap<>();
-
-    private class Handler implements ServerCallHandler<Message<?>, Message<?>> {
-
-        @Override
-        public ServerCall.Listener<Message<?>> startCall(
-                ServerCall<Message<?>, Message<?>> call, Metadata headers) {
-
-            final String clientAddress = headers.get(GRpcServerSpec.HEADER_CLIENT_ADDRESS);
-            final ServerConnection serverConnection =
-                    new ServerConnection(
-                            call,
-                            getInternalAddress() + ":" + getPort(),
-                            GRpcService.this::handleRpcInvocation,
-                            () -> connectionsAsServer.remove(clientAddress));
-            // TODO: handle duplicate connections
-            connectionsAsServer.put(clientAddress, serverConnection);
-            return serverConnection;
-        }
-    }
-
-    private Optional<GRpcServer> resolveTarget(String target) {
-        if (target.endsWith("*")) {
-            String targetWithoutWildcard = target.substring(0, target.length() - 1);
-
-            return targets.keySet().stream()
-                    .filter(t -> t.startsWith(targetWithoutWildcard))
-                    .map(targets::get)
-                    .findFirst();
-        } else {
-            return Optional.ofNullable(targets.get(target));
+    private static void checkGateway(GRpcServer endpoint, Class<?> gateway)
+            throws HandshakeException {
+        if (!gateway.isAssignableFrom(endpoint.getRpcEndpoint().getClass())) {
+            throw new HandshakeException(
+                    String.format(
+                            "The rpc endpoint does not support the gateway %s.",
+                            gateway.getSimpleName()));
         }
     }
 
     /**
-     * Handle rpc invocations by looking up the rpc method on the rpc endpoint and calling this
-     * method with the provided method arguments. If the method has a return value, it is returned
-     * to the sender of the call.
+     * Answers the connect of a gateway of another service.
+     *
+     * @return the name under which the gateway addresses the endpoint from now on
      */
-    private CompletableFuture<?> handleRpcInvocation(String target, Request message)
-            throws RpcConnectionException {
+    String handshake(String endpointName, String gatewayClassName) throws RpcException {
+        final GRpcServer endpoint = resolve(endpointName);
+        final Class<?> gateway;
+        try {
+            gateway = Class.forName(gatewayClassName, false, flinkClassLoader);
+        } catch (ClassNotFoundException e) {
+            throw new HandshakeException(
+                    String.format(
+                            "The rpc endpoint does not know the gateway %s.", gatewayClassName),
+                    e);
+        }
+        checkGateway(endpoint, gateway);
+        return endpoint.getWireName();
+    }
 
-        final RpcInvocation rpcInvocation = message.getPayload();
+    /**
+     * Resolves the name a remote gateway sends. A gateway to an endpoint that has been replaced by
+     * one with the same name must not reach the new one.
+     */
+    @Nullable
+    GRpcServer lookupWireName(String wireName) {
+        final int separator = wireName.lastIndexOf('#');
+        final GRpcServer endpoint =
+                separator < 0 ? null : endpoints.get(wireName.substring(0, separator));
+        return endpoint != null && endpoint.getWireName().equals(wireName) ? endpoint : null;
+    }
 
-        GRpcServer rpcServer = targets.get(target);
-        if (rpcServer == null) {
-            if (rpcInvocation == null) {
-                // shutdown signal; server already shut down
-                return CompletableFuture.completedFuture(null);
-            }
-            // check for wildcard endpoint name
-            Optional<GRpcServer> gRpcServer = resolveTarget(target);
-            if (gRpcServer.isPresent()) {
-                rpcServer = gRpcServer.get();
-            } else {
-                return FutureUtils.completedExceptionally(
-                        new RecipientUnreachableException(
-                                "unknown", target, rpcInvocation.toString()));
+    // ------------------------------------------------------------------------
+    //  Connections
+    // ------------------------------------------------------------------------
+
+    @Override
+    public ServerServiceDefinition bindService() {
+        return GRpcServerSpec.createService(
+                (call, headers) -> {
+                    final ServerConnection connection = new ServerConnection(this, call);
+                    serverConnections.add(connection);
+                    if (serverStopped) {
+                        connection.close(STOPPING);
+                    }
+                    return connection;
+                });
+    }
+
+    void forget(ServerConnection connection) {
+        serverConnections.remove(connection);
+    }
+
+    void forget(String remoteHostPort, ClientConnection connection) {
+        connections.remove(remoteHostPort, connection);
+        endedConnections.removeIf(ClientConnection::isTerminated);
+        endedConnections.add(connection);
+    }
+
+    /** The connection to a remote service; dials if there is none or the last one ended. */
+    private ClientConnection connection(GRpcUrl url) {
+        return connections.compute(
+                url.hostPort().toLowerCase(Locale.ROOT),
+                (remoteHostPort, existing) -> {
+                    if (existing != null && !existing.isClosed()) {
+                        return existing;
+                    } else if (stopped) {
+                        throw new IllegalStateException("RpcService is stopped");
+                    }
+                    return new ClientConnection(this, remoteHostPort, newChannel(url));
+                });
+    }
+
+    private ManagedChannel newChannel(GRpcUrl url) {
+        final NettyChannelBuilder builder =
+                NettyChannelBuilder.forAddress(url.host, url.port)
+                        .executor(executorService)
+                        .offloadExecutor(executorService)
+                        // a stream which ends fails its calls; they are not replayed
+                        .disableRetry()
+                        .maxInboundMessageSize(maximumInboundMessageSize())
+                        .withOption(
+                                ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                                (int) configuration.get(RpcOptions.TCP_TIMEOUT).toMillis())
+                        .withOption(ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true));
+        if (clientSslContext == null) {
+            // need to explicitly opt-in to use plain text
+            builder.usePlaintext();
+        } else {
+            builder.sslContext(clientSslContext);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Asks the remote service for the endpoint. A connection which ended since its last use is only
+     * noticed now, so the handshake is repeated once on a new connection in that case.
+     */
+    private CompletableFuture<String> handshake(
+            GRpcUrl url, String gatewayClassName, boolean retry) {
+        final ClientConnection connection;
+        try {
+            connection = connection(url);
+        } catch (RuntimeException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+        final boolean reused = connection.isEstablished();
+        return withTimeout(
+                        connection.ask(Frame.CONNECT, url.endpointName, gatewayClassName),
+                        rpcTimeout)
+                .handle(
+                        (value, failure) -> {
+                            if (failure == null) {
+                                return deserializeWireName(value);
+                            } else if (retry
+                                    && reused
+                                    && failure instanceof RecipientUnreachableException) {
+                                return handshake(url, gatewayClassName, false);
+                            }
+                            return FutureUtils.<String>completedExceptionally(failure);
+                        })
+                .thenCompose(Function.identity());
+    }
+
+    private CompletableFuture<String> deserializeWireName(Object value) {
+        try {
+            return CompletableFuture.completedFuture(
+                    InstantiationUtil.deserializeObject(
+                            ((GRpcServer.SerializedResult) value).bytes, flinkClassLoader));
+        } catch (IOException | ClassNotFoundException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+    }
+
+    /** Target for an endpoint of another RPC service; messages are serialized. */
+    private final class RemoteTarget implements GRpcGateway.Target {
+        private final GRpcUrl url;
+        private final String wireName;
+
+        RemoteTarget(GRpcUrl url, String wireName) {
+            this.url = url;
+            this.wireName = wireName;
+        }
+
+        @Override
+        public boolean isLocal() {
+            return false;
+        }
+
+        @Override
+        public void tell(Object message) {
+            try {
+                connection(url).tell(wireName, message);
+            } catch (RuntimeException e) {
+                LOG.debug("Dropping {} sent to {}.", message, url.hostPort(), e);
             }
         }
 
-        return rpcServer.handleRpcInvocation(message.getFencingToken(), message.getPayload());
+        @Override
+        public CompletableFuture<Object> ask(Object message, boolean serializeResult) {
+            try {
+                return connection(url).ask(Frame.ASK, wireName, message);
+            } catch (RuntimeException e) {
+                final RecipientUnreachableException exception =
+                        new RecipientUnreachableException(
+                                hostPort(), url.hostPort(), String.valueOf(e));
+                exception.initCause(e);
+                return FutureUtils.completedExceptionally(exception);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  Shutdown
+    // ------------------------------------------------------------------------
+
+    @Override
+    public CompletableFuture<Void> closeAsync() {
+        final List<CompletableFuture<Void>> endpointTerminations = new ArrayList<>();
+        synchronized (lock) {
+            if (stopped) {
+                return terminationFuture;
+            }
+            LOG.info("Stopping RPC service at {}.", hostPort());
+            stopped = true;
+            for (GRpcServer endpoint : endpoints.values()) {
+                endpointTerminations.add(endpoint.getTerminationFuture());
+                endpoint.control(GRpcServer.Control.TERMINATE);
+            }
+        }
+
+        FutureUtils.waitForAll(endpointTerminations)
+                .whenComplete(
+                        (ignored, failure) -> {
+                            final List<ClientConnection> outgoing =
+                                    new ArrayList<>(connections.values());
+                            final List<CompletableFuture<Void>> written = new ArrayList<>();
+                            outgoing.forEach(connection -> written.add(connection.closeAsync()));
+                            FutureUtils.waitForAll(written)
+                                    .whenComplete(
+                                            (alsoIgnored, writeFailure) -> {
+                                                // waiting for the connections must not block a
+                                                // thread of the executor or of an endpoint
+                                                final Thread shutdown =
+                                                        new Thread(
+                                                                () -> shutDown(outgoing, failure),
+                                                                "flink-grpc-shutdown");
+                                                shutdown.setDaemon(true);
+                                                shutdown.setContextClassLoader(flinkClassLoader);
+                                                shutdown.start();
+                                            });
+                        });
+        return terminationFuture;
+    }
+
+    private void shutDown(List<ClientConnection> outgoing, @Nullable Throwable failure) {
+        final long deadline = System.nanoTime() + SHUTDOWN_TIMEOUT.toNanos();
+        try {
+            outgoing.addAll(endedConnections);
+            for (ClientConnection connection : outgoing) {
+                connection.awaitTermination(deadline - System.nanoTime());
+            }
+            if (server != null) {
+                server.shutdown();
+                serverStopped = true;
+                new ArrayList<>(serverConnections)
+                        .forEach(connection -> connection.close(STOPPING));
+                if (!server.awaitTermination(
+                        Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    server.shutdownNow();
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            LOG.warn("Error while closing the connections of the RPC service.", t);
+        }
+        executorService.shutdown();
+        LOG.info("Stopped RPC service at {}.", hostPort());
+        if (failure != null) {
+            terminationFuture.completeExceptionally(failure);
+        } else {
+            terminationFuture.complete(null);
+        }
     }
 }

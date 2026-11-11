@@ -33,11 +33,13 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.MalformedURLException;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.Iterator;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.function.Function;
 
 /** A gRPC-based {@link RpcSystem}. */
@@ -68,19 +70,30 @@ public class GRpcSystem implements RpcSystem {
             //noinspection ResultOfMethodCallIgnored
             InetAddress.getByName(hostname);
         }
-        return hostname + ":" + port + "@" + endpointName;
+        return GRpcUrl.format(hostname, port, endpointName);
     }
 
     @Override
-    public InetSocketAddress getInetSocketAddressFromRpcUrl(String url) {
-        return new InetSocketAddress(
-                url.substring(0, url.indexOf(":")),
-                Integer.parseInt(url.substring(url.indexOf(":") + 1, url.indexOf("@"))));
+    public InetSocketAddress getInetSocketAddressFromRpcUrl(String url) throws Exception {
+        final GRpcUrl rpcUrl = GRpcUrl.parse(url);
+        if (rpcUrl.host == null) {
+            throw new MalformedURLException("RPC URL without a network address: " + url);
+        }
+        return new InetSocketAddress(rpcUrl.host, rpcUrl.port);
     }
 
     @Override
     public long getMaximumMessageSizeInBytes(Configuration config) {
         return GRpcService.getMaximumMessageSizeInBytes(config);
+    }
+
+    /** Threads of the RPC system run with the class loader of Flink as context class loader. */
+    static ThreadFactory withFlinkClassLoader(ThreadFactory threadFactory) {
+        return runnable -> {
+            final Thread thread = threadFactory.newThread(runnable);
+            thread.setContextClassLoader(RpcService.class.getClassLoader());
+            return thread;
+        };
     }
 
     private static class GRpcServiceBuilder implements RpcServiceBuilder {
@@ -146,7 +159,7 @@ public class GRpcSystem implements RpcSystem {
                 FixedThreadPoolExecutorConfiguration executorConfiguration) {
             scheduledExecutorServiceFactory =
                     componentName ->
-                            Executors.newScheduledThreadPool(
+                            newExecutor(
                                     executorConfiguration.getMaxNumThreads(),
                                     new ExecutorThreadFactory.Builder()
                                             .setPoolName(componentName + "-rpc-pool")
@@ -174,13 +187,23 @@ public class GRpcSystem implements RpcSystem {
 
             scheduledExecutorServiceFactory =
                     componentName ->
-                            Executors.newScheduledThreadPool(
+                            newExecutor(
                                     parallelism,
                                     new ExecutorThreadFactory.Builder()
                                             .setPoolName("flink-" + componentName)
                                             .setExceptionHandler(FatalExitExceptionHandler.INSTANCE)
                                             .build());
             return this;
+        }
+
+        private static ScheduledExecutorService newExecutor(
+                int threads, ThreadFactory threadFactory) {
+            final ScheduledThreadPoolExecutor executor =
+                    new ScheduledThreadPoolExecutor(threads, withFlinkClassLoader(threadFactory));
+            executor.setRemoveOnCancelPolicy(true);
+            // tasks of the scheduled executor do not run after the service terminated
+            executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+            return executor;
         }
 
         @Override
