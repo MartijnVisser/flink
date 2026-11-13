@@ -98,6 +98,19 @@ public class GRpcService implements RpcService, BindableService {
     /** How long a closing service waits for its connections to end before it cuts them. */
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(5L);
 
+    /**
+     * A connection on which nothing has arrived for this long is probed with a ping, and dropped if
+     * the ping is not answered within {@link #KEEPALIVE_TIMEOUT}. Without it a connection which
+     * stalls without being closed, as under heavy packet loss or when the remote host disappears,
+     * is kept and used for every later call and connect. Dropping a connection fails its open calls
+     * as unreachable, which the heartbeats count, so both together are longer than the default
+     * heartbeat timeout of 50 s: the heartbeat decides whether a silent peer is lost, the keepalive
+     * makes sure that what follows does not use the dead connection.
+     */
+    private static final Duration KEEPALIVE_TIME = Duration.ofSeconds(30L);
+
+    private static final Duration KEEPALIVE_TIMEOUT = Duration.ofSeconds(30L);
+
     private static final Status STOPPING =
             Status.UNAVAILABLE.withDescription("The RPC service is stopping.");
 
@@ -229,6 +242,10 @@ public class GRpcService implements RpcService, BindableService {
                         .withOption(ChannelOption.ALLOCATOR, new UnpooledByteBufAllocator(true))
                         .sslContext(sslContext)
                         .maxInboundMessageSize(maximumInboundMessageSize())
+                        .keepAliveTime(KEEPALIVE_TIME.toMillis(), TimeUnit.MILLISECONDS)
+                        .keepAliveTimeout(KEEPALIVE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                        // a server refuses pings which come faster than it permits
+                        .permitKeepAliveTime(KEEPALIVE_TIME.toMillis() / 2, TimeUnit.MILLISECONDS)
                         .build()
                         .start();
             } catch (IOException e) {
@@ -586,6 +603,8 @@ public class GRpcService implements RpcService, BindableService {
                         // a stream which ends fails its calls; they are not replayed
                         .disableRetry()
                         .maxInboundMessageSize(maximumInboundMessageSize())
+                        .keepAliveTime(KEEPALIVE_TIME.toMillis(), TimeUnit.MILLISECONDS)
+                        .keepAliveTimeout(KEEPALIVE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
                         .withOption(
                                 ChannelOption.CONNECT_TIMEOUT_MILLIS,
                                 (int) configuration.get(RpcOptions.TCP_TIMEOUT).toMillis())
