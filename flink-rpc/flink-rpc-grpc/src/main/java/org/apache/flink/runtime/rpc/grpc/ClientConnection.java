@@ -47,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -59,7 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * which it stops being once the remote service reads more slowly than this one writes; until then
  * the message waits here. A call made while more than the limit is waiting is not accepted: it
  * fails with a {@link RpcRuntimeException}, which a call without a response throws to its caller.
- * Messages which are not serialized yet count with the average size of those sent before.
+ * Messages which are not serialized yet count with the average size of those serialized so far.
  */
 final class ClientConnection extends ClientCall.Listener<Frame> {
 
@@ -81,7 +82,12 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
     private boolean halfCloseWhenWritten;
 
     private final long maximumWaitingBytes;
+
+    /** Bytes in the outbox. */
     private final AtomicLong waitingBytes = new AtomicLong();
+
+    /** Calls which wait to be serialized. */
+    private final AtomicInteger unserialized = new AtomicInteger();
 
     /** Running average of the serialized size of a message; only an estimate, so not atomic. */
     private volatile long averageMessageSize = 1024L;
@@ -148,7 +154,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             undeliverable(message, response);
             return;
         }
-        if (waitingBytes.get() > maximumWaitingBytes) {
+        if (getWaitingBytes() > maximumWaitingBytes) {
             final RpcRuntimeException overloaded =
                     new RpcRuntimeException(
                             "More than "
@@ -162,10 +168,8 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             response.completeExceptionally(overloaded);
             return;
         }
-        final long estimate = averageMessageSize;
-        waitingBytes.addAndGet(estimate);
-        final Runnable task =
-                () -> serializeAndWrite(type, id, target, message, response, estimate);
+        unserialized.incrementAndGet();
+        final Runnable task = () -> serializeAndWrite(type, id, target, message, response);
         try {
             // off the caller's thread, so that a slow serialization only delays the calls to
             // the same endpoint; a queue takes tasks only while its entry is locked, so that an
@@ -182,7 +186,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
                         return sender;
                     });
         } catch (RejectedExecutionException e) {
-            waitingBytes.addAndGet(-estimate);
+            unserialized.decrementAndGet();
             undeliverable(message, response);
         }
     }
@@ -196,9 +200,14 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
         return senders.size();
     }
 
+    /**
+     * What waits to be sent. The size of a call is only known once it is serialized; until then it
+     * counts with the current average, so that a change of the sizes also corrects the calls which
+     * were accepted before it.
+     */
     @VisibleForTesting
     long getWaitingBytes() {
-        return waitingBytes.get();
+        return waitingBytes.get() + unserialized.get() * averageMessageSize;
     }
 
     private void serializeAndWrite(
@@ -206,8 +215,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             long id,
             String target,
             Object message,
-            @Nullable CompletableFuture<Object> response,
-            long estimate) {
+            @Nullable CompletableFuture<Object> response) {
         final byte[] payload;
         try {
             payload = InstantiationUtil.serializeObject(message);
@@ -220,7 +228,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
                                 + " .");
             }
         } catch (Throwable t) {
-            waitingBytes.addAndGet(-estimate);
+            unserialized.decrementAndGet();
             final RpcException failure =
                     new RpcException(
                             "Could not send " + message + " to " + remoteHostPort + '.', t);
@@ -234,7 +242,8 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
         }
         final long average = averageMessageSize;
         averageMessageSize = average + (payload.length - average) / 8;
-        waitingBytes.addAndGet(payload.length - estimate);
+        waitingBytes.addAndGet(payload.length);
+        unserialized.decrementAndGet();
         synchronized (sendLock) {
             if (!closed) {
                 outbox.add(new Frame(type, id, target, payload));
