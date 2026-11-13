@@ -43,7 +43,9 @@ import org.apache.flink.util.concurrent.ScheduledExecutorServiceAdapter;
 
 import io.grpc.BindableService;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.netty.GrpcSslContexts;
@@ -560,6 +562,16 @@ public class GRpcService implements RpcService, BindableService {
     public ServerServiceDefinition bindService() {
         return GRpcServerSpec.createService(
                 (call, headers) -> {
+                    final String version = headers.get(GRpcServerSpec.VERSION_KEY);
+                    if (!GRpcServerSpec.VERSION.equals(version)) {
+                        call.close(
+                                Status.FAILED_PRECONDITION.withDescription(
+                                        String.format(
+                                                "This RPC service speaks version %s of the RPC protocol, the caller version %s.",
+                                                GRpcServerSpec.VERSION, version)),
+                                new Metadata());
+                        return new ServerCall.Listener<Frame>() {};
+                    }
                     final ServerConnection connection =
                             new ServerConnection(this, call, maximumQueuedBytes);
                     serverConnections.add(connection);

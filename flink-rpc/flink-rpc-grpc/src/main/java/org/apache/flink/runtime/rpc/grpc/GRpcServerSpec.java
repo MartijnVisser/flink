@@ -18,6 +18,7 @@
 
 package org.apache.flink.runtime.rpc.grpc;
 
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerServiceDefinition;
@@ -29,6 +30,16 @@ import static io.grpc.MethodDescriptor.generateFullMethodName;
 public class GRpcServerSpec {
 
     private static final String SERVICE = "Server";
+
+    /**
+     * The version of the frames and of the handshake. A service only accepts streams of its own
+     * version, so that a change of either is refused when the stream starts instead of being
+     * misread.
+     */
+    static final String VERSION = "1";
+
+    static final Metadata.Key<String> VERSION_KEY =
+            Metadata.Key.of("flink-rpc-version", Metadata.ASCII_STRING_MARSHALLER);
 
     /** One stream per pair of services and direction carries all calls, in order. */
     static final MethodDescriptor<Frame, Frame> METHOD =

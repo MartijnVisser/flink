@@ -101,7 +101,9 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
         this.channel = channel;
         this.maximumWaitingBytes = maximumWaitingBytes;
         this.call = channel.newCall(GRpcServerSpec.METHOD, CallOptions.DEFAULT);
-        this.call.start(this, new Metadata());
+        final Metadata headers = new Metadata();
+        headers.put(GRpcServerSpec.VERSION_KEY, GRpcServerSpec.VERSION);
+        this.call.start(this, headers);
         this.call.request(1);
     }
 
