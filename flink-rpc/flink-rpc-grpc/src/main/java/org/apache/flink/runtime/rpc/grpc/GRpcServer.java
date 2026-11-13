@@ -34,10 +34,8 @@ import org.apache.flink.runtime.rpc.messages.LocalFencedMessage;
 import org.apache.flink.runtime.rpc.messages.RpcInvocation;
 import org.apache.flink.runtime.rpc.messages.RunAsync;
 import org.apache.flink.util.ExceptionUtils;
-import org.apache.flink.util.FatalExitExceptionHandler;
 import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.MdcUtils;
-import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 import org.apache.flink.util.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
@@ -54,7 +52,6 @@ import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -64,8 +61,11 @@ import static org.apache.flink.runtime.concurrent.ClassLoadingUtils.runWithConte
 
 /**
  * A gRPC-based {@link RpcServer}. Runs one {@link RpcEndpoint}: every message to it, whether it
- * comes from a gateway of the same {@link GRpcService} or over the network, is handled by the
- * endpoint's dedicated main thread, in arrival order.
+ * comes from a gateway of the same {@link GRpcService} or over the network, is handled in arrival
+ * order and by one thread at a time. That thread, the endpoint's main thread for the duration, is
+ * borrowed from the executor of the RPC service, so that the number of threads does not grow with
+ * the number of endpoints. An endpoint which blocks holds its thread; the other endpoints run on
+ * the remaining ones.
  *
  * <p>The life cycle is the one flink-runtime relies on: calls are rejected until the endpoint is
  * started, {@code onStop} runs in the main thread, the endpoint keeps handling messages until the
@@ -105,7 +105,7 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
     private final Map<String, String> loggingContext;
     private final ClassLoader flinkClassLoader;
     private final MainThreadValidatorUtil mainThreadValidator;
-    private final ScheduledThreadPoolExecutor mainThread;
+    private final SerialExecutor mailbox;
     private final CompletableFuture<Void> terminationFuture = new CompletableFuture<>();
     private final AtomicBoolean stopped = new AtomicBoolean();
 
@@ -115,7 +115,7 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
     private volatile boolean stopRequested;
     @Nullable private volatile Throwable terminationFailure;
 
-    /** Only accessed by the main thread. */
+    /** Only accessed while handling a message. */
     private State state = State.STOPPED;
 
     GRpcServer(
@@ -129,18 +129,7 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
         this.loggingContext = loggingContext;
         this.flinkClassLoader = service.getFlinkClassLoader();
         this.mainThreadValidator = new MainThreadValidatorUtil(rpcEndpoint);
-        // the thread is only created once the first message arrives
-        this.mainThread =
-                new ScheduledThreadPoolExecutor(
-                        1,
-                        GRpcSystem.withFlinkClassLoader(
-                                new ExecutorThreadFactory.Builder()
-                                        .setPoolName(
-                                                "flink-grpc-service-" + rpcEndpoint.getEndpointId())
-                                        .setExceptionHandler(FatalExitExceptionHandler.INSTANCE)
-                                        .build()));
-        this.mainThread.setRemoveOnCancelPolicy(true);
-        this.mainThread.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        this.mailbox = new SerialExecutor(service.getExecutor());
     }
 
     public RpcEndpoint getRpcEndpoint() {
@@ -249,7 +238,7 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
     }
 
     /**
-     * Queues a message for the main thread.
+     * Queues a message for the endpoint.
      *
      * @param responder receives the result or the failure of an ask, null for fire-and-forget
      * @param serializeResult whether the responder gets the result as a {@link SerializedResult}
@@ -259,17 +248,9 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
             @Nullable BiConsumer<Object, Throwable> responder,
             boolean serializeResult) {
         try {
-            // a task which loses the race against the termination of the thread is cancelled
-            // instead of rejected
-            if (mainThread
-                    .schedule(
-                            () -> handle(message, responder, serializeResult),
-                            0L,
-                            TimeUnit.NANOSECONDS)
-                    .isCancelled()) {
-                deadLetter(message, responder);
-            }
+            mailbox.execute(() -> handle(message, responder, serializeResult));
         } catch (RejectedExecutionException e) {
+            // the RPC service has shut down
             deadLetter(message, responder);
         }
     }
@@ -431,9 +412,8 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
             return;
         }
         state = State.TERMINATED;
+        // what is queued already or arrives later is answered as undeliverable
         service.unregister(this);
-        // what is queued already is still run, and answered as undeliverable
-        mainThread.shutdown();
         final Throwable failure = terminationFailure;
         service.runDetached(
                 () -> {
@@ -535,8 +515,11 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
             // must not run under a new one
             final Object delayed = selfMessage(new RunAsync(runAsync.getRunnable(), 0L));
             try {
-                mainThread.schedule(
-                        () -> handle(delayed, null, false), delayNanos, TimeUnit.NANOSECONDS);
+                service.getExecutor()
+                        .schedule(
+                                () -> deliver(delayed, null, false),
+                                delayNanos,
+                                TimeUnit.NANOSECONDS);
             } catch (RejectedExecutionException e) {
                 // the endpoint terminated; scheduled work is dropped
             }

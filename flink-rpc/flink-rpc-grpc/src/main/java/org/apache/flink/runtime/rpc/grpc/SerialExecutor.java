@@ -45,8 +45,10 @@ final class SerialExecutor implements Executor, Runnable {
         try {
             trySchedule();
         } catch (RejectedExecutionException e) {
-            queue.remove(task);
-            throw e;
+            // unless the last run has taken the task with it
+            if (queue.remove(task)) {
+                throw e;
+            }
         }
     }
 
@@ -73,7 +75,11 @@ final class SerialExecutor implements Executor, Runnable {
             try {
                 trySchedule();
             } catch (RejectedExecutionException e) {
-                // the RPC service shut down; what is still queued is dropped with it
+                // the RPC service shut down and nothing runs later, so what is queued runs here
+                Runnable task;
+                while ((task = queue.poll()) != null) {
+                    task.run();
+                }
             }
         }
     }
