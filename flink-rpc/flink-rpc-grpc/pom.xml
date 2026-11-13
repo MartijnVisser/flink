@@ -64,11 +64,6 @@ under the License.
 			<optional>${flink.markBundledAsOptional}</optional>
 		</dependency>
 		<dependency>
-			<groupId>io.grpc</groupId>
-			<artifactId>grpc-inprocess</artifactId>
-			<optional>${flink.markBundledAsOptional}</optional>
-		</dependency>
-		<dependency>
 			<!-- The io.netty dependencies are only used for compilation and tests; see the shade-plugin configuration. -->
 			<groupId>io.grpc</groupId>
 			<artifactId>grpc-netty</artifactId>
