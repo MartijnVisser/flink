@@ -24,7 +24,10 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Runs its tasks one at a time, in the order they were submitted, on a shared executor. */
+/**
+ * Runs its tasks one at a time, in the order they were submitted, on a shared executor. Tells its
+ * owner when it has run out of tasks, so that the owner can drop it.
+ */
 final class SerialExecutor implements Executor, Runnable {
 
     /** Tasks run per scheduling, so that one busy queue does not starve the others. */
@@ -33,9 +36,20 @@ final class SerialExecutor implements Executor, Runnable {
     private final Queue<Runnable> queue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean scheduled = new AtomicBoolean();
     private final Executor executor;
+    private final Runnable onIdle;
 
     SerialExecutor(Executor executor) {
+        this(executor, () -> {});
+    }
+
+    SerialExecutor(Executor executor, Runnable onIdle) {
         this.executor = executor;
+        this.onIdle = onIdle;
+    }
+
+    /** Whether no task is queued or running. */
+    boolean isIdle() {
+        return queue.isEmpty() && !scheduled.get();
     }
 
     /** Throws a {@link RejectedExecutionException} once the shared executor is shut down. */
@@ -80,6 +94,9 @@ final class SerialExecutor implements Executor, Runnable {
                 while ((task = queue.poll()) != null) {
                     task.run();
                 }
+            }
+            if (isIdle()) {
+                onIdle.run();
             }
         }
     }

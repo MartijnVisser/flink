@@ -18,6 +18,7 @@
 
 package org.apache.flink.runtime.rpc.grpc;
 
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
 import org.apache.flink.util.ExceptionUtils;
@@ -119,14 +120,34 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             undeliverable(message, response);
             return;
         }
+        final Runnable task = () -> serializeAndWrite(type, id, target, message, response);
         try {
             // off the caller's thread, so that a slow serialization only delays the calls to
-            // the same endpoint
-            senders.computeIfAbsent(target, ignored -> new SerialExecutor(service.getExecutor()))
-                    .execute(() -> serializeAndWrite(type, id, target, message, response));
+            // the same endpoint; a queue takes tasks only while its entry is locked, so that an
+            // idle one can be dropped without losing the order
+            senders.compute(
+                    target,
+                    (ignored, existing) -> {
+                        final SerialExecutor sender =
+                                existing != null
+                                        ? existing
+                                        : new SerialExecutor(
+                                                service.getExecutor(), () -> release(target));
+                        sender.execute(task);
+                        return sender;
+                    });
         } catch (RejectedExecutionException e) {
             undeliverable(message, response);
         }
+    }
+
+    private void release(String target) {
+        senders.computeIfPresent(target, (ignored, sender) -> sender.isIdle() ? null : sender);
+    }
+
+    @VisibleForTesting
+    int getNumberOfSenders() {
+        return senders.size();
     }
 
     private void serializeAndWrite(
