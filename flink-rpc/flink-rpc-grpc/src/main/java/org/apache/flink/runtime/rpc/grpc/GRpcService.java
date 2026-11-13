@@ -175,8 +175,10 @@ public class GRpcService implements RpcService, BindableService {
         this.forceRpcInvocationSerialization =
                 RpcOptions.isForceRpcInvocationSerializationEnabled(configuration);
         this.maximumFramesize = getMaximumMessageSizeInBytes(configuration);
-        // both leave room for several messages of the maximum size
-        this.maximumWaitingBytes = Math.max(64L << 20, 4 * maximumFramesize);
+        // both leave room for several messages of the maximum size; what a sender may hold
+        // follows the heap, because it is the heap that this limit protects
+        this.maximumWaitingBytes =
+                Math.max(4 * maximumFramesize, Runtime.getRuntime().maxMemory() / 8);
         this.maximumQueuedBytes = Math.max(16L << 20, 2 * maximumFramesize);
 
         if (externalAddress == null) {
