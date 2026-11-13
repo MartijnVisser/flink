@@ -116,6 +116,12 @@ public class GRpcService implements RpcService, BindableService {
     private final boolean forceRpcInvocationSerialization;
     private final long maximumFramesize;
 
+    /** Bytes which may wait to be sent on a connection before calls are rejected. */
+    private final long maximumWaitingBytes;
+
+    /** Bytes of calls which the endpoints may have pending per incoming connection. */
+    private final long maximumQueuedBytes;
+
     /** Null for a service that is only reachable from within the process. */
     @Nullable private final Server server;
 
@@ -154,6 +160,9 @@ public class GRpcService implements RpcService, BindableService {
         this.forceRpcInvocationSerialization =
                 RpcOptions.isForceRpcInvocationSerializationEnabled(configuration);
         this.maximumFramesize = getMaximumMessageSizeInBytes(configuration);
+        // both leave room for several messages of the maximum size
+        this.maximumWaitingBytes = Math.max(64L << 20, 4 * maximumFramesize);
+        this.maximumQueuedBytes = Math.max(16L << 20, 2 * maximumFramesize);
 
         if (externalAddress == null) {
             this.server = null;
@@ -534,7 +543,8 @@ public class GRpcService implements RpcService, BindableService {
     public ServerServiceDefinition bindService() {
         return GRpcServerSpec.createService(
                 (call, headers) -> {
-                    final ServerConnection connection = new ServerConnection(this, call);
+                    final ServerConnection connection =
+                            new ServerConnection(this, call, maximumQueuedBytes);
                     serverConnections.add(connection);
                     if (serverStopped) {
                         connection.close(STOPPING);
@@ -563,7 +573,8 @@ public class GRpcService implements RpcService, BindableService {
                     } else if (stopped) {
                         throw new IllegalStateException("RpcService is stopped");
                     }
-                    return new ClientConnection(this, remoteHostPort, newChannel(url));
+                    return new ClientConnection(
+                            this, remoteHostPort, newChannel(url), maximumWaitingBytes);
                 });
     }
 
@@ -645,11 +656,15 @@ public class GRpcService implements RpcService, BindableService {
 
         @Override
         public void tell(Object message) {
+            final ClientConnection connection;
             try {
-                connection(url).tell(wireName, message);
+                connection = connection(url);
             } catch (RuntimeException e) {
                 LOG.debug("Dropping {} sent to {}.", message, url.hostPort(), e);
+                return;
             }
+            // throws if too much is waiting to be sent already
+            connection.tell(wireName, message);
         }
 
         @Override

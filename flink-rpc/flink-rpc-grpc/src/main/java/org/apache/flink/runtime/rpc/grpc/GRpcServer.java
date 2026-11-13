@@ -247,10 +247,28 @@ public class GRpcServer implements RpcServer, GRpcGateway.Target {
             Object message,
             @Nullable BiConsumer<Object, Throwable> responder,
             boolean serializeResult) {
+        deliver(message, responder, serializeResult, () -> {});
+    }
+
+    /**
+     * Queues a message for the endpoint.
+     *
+     * @param taken runs when the message leaves the queue
+     */
+    void deliver(
+            Object message,
+            @Nullable BiConsumer<Object, Throwable> responder,
+            boolean serializeResult,
+            Runnable taken) {
         try {
-            mailbox.execute(() -> handle(message, responder, serializeResult));
+            mailbox.execute(
+                    () -> {
+                        taken.run();
+                        handle(message, responder, serializeResult);
+                    });
         } catch (RejectedExecutionException e) {
             // the RPC service has shut down
+            taken.run();
             deadLetter(message, responder);
         }
     }

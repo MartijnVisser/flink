@@ -33,11 +33,18 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 /**
  * The incoming stream of one remote RPC service. Hands the calls to the endpoints in the order they
  * arrive and writes the responses back on the same stream.
+ *
+ * <p>The calls which the endpoints have not taken yet are bounded: above the limit the connection
+ * stops asking gRPC for messages, so that the flow control of the stream holds the remote service
+ * back, and it asks again once the endpoints have worked off half of it. The stream is shared, so
+ * an endpoint which does not take its calls then also holds back the calls of this remote service
+ * to the other endpoints.
  */
 final class ServerConnection extends ServerCall.Listener<Frame> {
 
@@ -56,9 +63,19 @@ final class ServerConnection extends ServerCall.Listener<Frame> {
     private boolean closed;
     private int consumedSinceRequest;
 
-    ServerConnection(GRpcService service, ServerCall<Frame, Frame> call) {
+    private final long maximumQueuedBytes;
+    private final AtomicLong queuedBytes = new AtomicLong();
+
+    /** Whether messages are not requested for the time being. */
+    private volatile boolean paused;
+
+    /** Messages to request when the pause is over; guarded by the send lock. */
+    private int owed;
+
+    ServerConnection(GRpcService service, ServerCall<Frame, Frame> call, long maximumQueuedBytes) {
         this.service = service;
         this.call = call;
+        this.maximumQueuedBytes = maximumQueuedBytes;
         this.call.sendHeaders(new Metadata());
         this.call.request(2 * REQUEST_BATCH);
     }
@@ -89,8 +106,32 @@ final class ServerConnection extends ServerCall.Listener<Frame> {
         }
         if (++consumedSinceRequest == REQUEST_BATCH) {
             consumedSinceRequest = 0;
-            call.request(REQUEST_BATCH);
+            synchronized (sendLock) {
+                owed += REQUEST_BATCH;
+                paused = queuedBytes.get() > maximumQueuedBytes;
+                // an endpoint which took a message before it could see the pause does not end it
+                if (!paused || queuedBytes.get() <= maximumQueuedBytes / 2) {
+                    request();
+                }
+            }
         }
+    }
+
+    private void taken(int size) {
+        if (queuedBytes.addAndGet(-size) <= maximumQueuedBytes / 2 && paused) {
+            synchronized (sendLock) {
+                request();
+            }
+        }
+    }
+
+    /** Called with the send lock held. */
+    private void request() {
+        paused = false;
+        if (owed > 0 && !closed) {
+            call.request(owed);
+        }
+        owed = 0;
     }
 
     private void handle(Frame frame, @Nullable BiConsumer<Object, Throwable> responder)
@@ -103,7 +144,9 @@ final class ServerConnection extends ServerCall.Listener<Frame> {
         }
         final GRpcServer endpoint = service.lookupWireName(frame.target);
         if (endpoint != null) {
-            endpoint.deliver(message, responder, true);
+            final int size = frame.payload.length;
+            queuedBytes.addAndGet(size);
+            endpoint.deliver(message, responder, true, () -> taken(size));
         } else if (responder != null) {
             responder.accept(
                     null,

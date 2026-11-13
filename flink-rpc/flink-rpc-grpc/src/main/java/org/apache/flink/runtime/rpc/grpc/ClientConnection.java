@@ -21,6 +21,7 @@ package org.apache.flink.runtime.rpc.grpc;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
+import org.apache.flink.runtime.rpc.exceptions.RpcRuntimeException;
 import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.SerializedThrowable;
@@ -37,9 +38,11 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -51,6 +54,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * calls. Messages are serialized and written in the order they were sent per endpoint. Once the
  * stream ends every open request fails and the connection is dropped, so that the next call dials
  * again.
+ *
+ * <p>What waits to be sent is bounded. A message is only handed to gRPC while the stream is ready,
+ * which it stops being once the remote service reads more slowly than this one writes; until then
+ * the message waits here. A call made while more than the limit is waiting is not accepted: it
+ * fails with a {@link RpcRuntimeException}, which a call without a response throws to its caller.
+ * Messages which are not serialized yet count with the average size of those sent before.
  */
 final class ClientConnection extends ClientCall.Listener<Frame> {
 
@@ -65,15 +74,32 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
     private final AtomicLong nextId = new AtomicLong();
     private final Object sendLock = new Object();
 
+    /** Serialized messages which wait for the stream to become ready; guarded by the send lock. */
+    private final Queue<Frame> outbox = new ArrayDeque<>();
+
+    /** Whether the stream ends once the outbox is written; guarded by the send lock. */
+    private boolean halfCloseWhenWritten;
+
+    private final long maximumWaitingBytes;
+    private final AtomicLong waitingBytes = new AtomicLong();
+
+    /** Running average of the serialized size of a message; only an estimate, so not atomic. */
+    private volatile long averageMessageSize = 1024L;
+
     private volatile boolean closed;
     private volatile boolean established;
     private volatile String closeReason = "connection closed";
     @Nullable private volatile Throwable closeCause;
 
-    ClientConnection(GRpcService service, String remoteHostPort, ManagedChannel channel) {
+    ClientConnection(
+            GRpcService service,
+            String remoteHostPort,
+            ManagedChannel channel,
+            long maximumWaitingBytes) {
         this.service = service;
         this.remoteHostPort = remoteHostPort;
         this.channel = channel;
+        this.maximumWaitingBytes = maximumWaitingBytes;
         this.call = channel.newCall(GRpcServerSpec.METHOD, CallOptions.DEFAULT);
         this.call.start(this, new Metadata());
         this.call.request(1);
@@ -120,7 +146,24 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             undeliverable(message, response);
             return;
         }
-        final Runnable task = () -> serializeAndWrite(type, id, target, message, response);
+        if (waitingBytes.get() > maximumWaitingBytes) {
+            final RpcRuntimeException overloaded =
+                    new RpcRuntimeException(
+                            "More than "
+                                    + maximumWaitingBytes
+                                    + " bytes are waiting to be sent to "
+                                    + remoteHostPort
+                                    + ". The recipient does not read them fast enough.");
+            if (response == null) {
+                throw overloaded;
+            }
+            response.completeExceptionally(overloaded);
+            return;
+        }
+        final long estimate = averageMessageSize;
+        waitingBytes.addAndGet(estimate);
+        final Runnable task =
+                () -> serializeAndWrite(type, id, target, message, response, estimate);
         try {
             // off the caller's thread, so that a slow serialization only delays the calls to
             // the same endpoint; a queue takes tasks only while its entry is locked, so that an
@@ -137,6 +180,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
                         return sender;
                     });
         } catch (RejectedExecutionException e) {
+            waitingBytes.addAndGet(-estimate);
             undeliverable(message, response);
         }
     }
@@ -150,12 +194,18 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
         return senders.size();
     }
 
+    @VisibleForTesting
+    long getWaitingBytes() {
+        return waitingBytes.get();
+    }
+
     private void serializeAndWrite(
             byte type,
             long id,
             String target,
             Object message,
-            @Nullable CompletableFuture<Object> response) {
+            @Nullable CompletableFuture<Object> response,
+            long estimate) {
         final byte[] payload;
         try {
             payload = InstantiationUtil.serializeObject(message);
@@ -168,6 +218,7 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
                                 + " .");
             }
         } catch (Throwable t) {
+            waitingBytes.addAndGet(-estimate);
             final RpcException failure =
                     new RpcException(
                             "Could not send " + message + " to " + remoteHostPort + '.', t);
@@ -179,17 +230,46 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
             return;
         }
+        final long average = averageMessageSize;
+        averageMessageSize = average + (payload.length - average) / 8;
+        waitingBytes.addAndGet(payload.length - estimate);
         synchronized (sendLock) {
             if (!closed) {
-                try {
-                    call.sendMessage(new Frame(type, id, target, payload));
-                    return;
-                } catch (RuntimeException e) {
-                    LOG.debug("Could not write to the connection to {}.", remoteHostPort, e);
-                }
+                outbox.add(new Frame(type, id, target, payload));
+                writeWhileReady();
+                return;
             }
         }
+        waitingBytes.addAndGet(-payload.length);
         undeliverable(message, response);
+    }
+
+    /**
+     * Hands messages to gRPC for as long as it does not have to buffer them. Called with the send
+     * lock held.
+     */
+    private void writeWhileReady() {
+        try {
+            Frame frame;
+            while (call.isReady() && (frame = outbox.poll()) != null) {
+                waitingBytes.addAndGet(-frame.payload.length);
+                call.sendMessage(frame);
+            }
+            if (halfCloseWhenWritten && outbox.isEmpty()) {
+                halfCloseWhenWritten = false;
+                call.halfClose();
+            }
+        } catch (RuntimeException e) {
+            // the stream has ended; onClose fails the open requests
+            LOG.debug("Could not write to the connection to {}.", remoteHostPort, e);
+        }
+    }
+
+    @Override
+    public void onReady() {
+        synchronized (sendLock) {
+            writeWhileReady();
+        }
     }
 
     private void undeliverable(Object message, @Nullable CompletableFuture<Object> response) {
@@ -255,6 +335,8 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
             }
             closeCause = status.getCause();
             closed = true;
+            halfCloseWhenWritten = false;
+            outbox.clear();
         }
         LOG.debug("The connection to {} ended: {}", remoteHostPort, status);
         service.forget(remoteHostPort, this);
@@ -271,7 +353,8 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
 
     /**
      * Ends the stream after everything that was sent so far is written; the remote service ends it
-     * in turn once it has read all of it.
+     * in turn once it has read all of it. The future completes when everything is serialized, which
+     * may be before a slow remote service has taken it.
      */
     CompletableFuture<Void> closeAsync() {
         final List<CompletableFuture<Void>> written = new ArrayList<>();
@@ -291,11 +374,8 @@ final class ClientConnection extends ClientCall.Listener<Frame> {
                                 if (!closed) {
                                     closed = true;
                                     closeReason = "this RPC service stopped";
-                                    try {
-                                        call.halfClose();
-                                    } catch (IllegalStateException e) {
-                                        // the stream ended already
-                                    }
+                                    halfCloseWhenWritten = true;
+                                    writeWhileReady();
                                 }
                             }
                             channel.shutdown();
