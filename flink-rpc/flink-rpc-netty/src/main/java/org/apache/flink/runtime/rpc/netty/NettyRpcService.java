@@ -69,9 +69,6 @@ public class NettyRpcService implements RpcService {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyRpcService.class);
 
-    /** Version of the wire protocol; both sides of a connection must agree. */
-    static final int VERSION = 1;
-
     private final Object lock = new Object();
     private final NettyRpcConfiguration configuration;
     private final ClassLoader flinkClassLoader = RpcService.class.getClassLoader();

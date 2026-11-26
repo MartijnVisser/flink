@@ -18,10 +18,10 @@
 
 package org.apache.flink.runtime.rpc.netty;
 
+import org.apache.flink.runtime.rpc.exceptions.HandshakeException;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 
-import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFuture;
-import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFutureListener;
+import org.apache.flink.shaded.netty4.io.netty.channel.Channel;
 
 import javax.annotation.Nullable;
 
@@ -36,8 +36,9 @@ import java.util.function.BiConsumer;
 
 /**
  * The outgoing connection to one remote RPC service. Requests are written in the order they are
- * made, also while the connection is still being established. Once the connection fails or closes
- * every open request fails and the connection is dropped, so that the next request dials again.
+ * made; those made while the connection is still being established wait until both sides have
+ * agreed on a protocol version. Once the connection fails or closes every open request fails and
+ * the connection is dropped, so that the next request dials again.
  */
 final class Connection {
 
@@ -52,16 +53,21 @@ final class Connection {
     @Nullable private CompletableFuture<Void> drained;
 
     private final AtomicLong outboundBytes = new AtomicLong();
-    private volatile ChannelFuture channelFuture;
+
+    private final Object sendLock = new Object();
+
+    /** Frames which wait for the handshake, in the order they were sent; null afterwards. */
+    @Nullable private ArrayDeque<Waiting> waiting = new ArrayDeque<>();
+
+    /** Set once the handshake is done. */
+    @Nullable private volatile Channel channel;
+
     private volatile boolean closed;
+    @Nullable private volatile Throwable closeCause;
 
     Connection(NettyRpcService service, String remoteHostPort) {
         this.service = service;
         this.remoteHostPort = remoteHostPort;
-    }
-
-    void setChannelFuture(ChannelFuture channelFuture) {
-        this.channelFuture = channelFuture;
     }
 
     String getRemoteHostPort() {
@@ -153,27 +159,59 @@ final class Connection {
     }
 
     void send(Frame frame, @Nullable CompletableFuture<Object> response) {
-        final int size = frame.payload.length;
-        outboundBytes.addAndGet(size);
-        channelFuture.addListener(
-                (ChannelFutureListener)
-                        connected -> {
-                            if (!connected.isSuccess()) {
-                                outboundBytes.addAndGet(-size);
-                                fail(response, connected.cause());
-                                return;
+        outboundBytes.addAndGet(frame.payload.length);
+        Channel established = channel;
+        if (established == null) {
+            synchronized (sendLock) {
+                if (waiting != null) {
+                    waiting.add(new Waiting(frame, response));
+                    return;
+                }
+                established = channel;
+            }
+        }
+        if (established == null) {
+            outboundBytes.addAndGet(-frame.payload.length);
+            fail(response, closeCause);
+        } else {
+            write(established, frame, response);
+        }
+    }
+
+    private void write(Channel target, Frame frame, @Nullable CompletableFuture<Object> response) {
+        target.writeAndFlush(frame)
+                .addListener(
+                        written -> {
+                            outboundBytes.addAndGet(-frame.payload.length);
+                            if (!written.isSuccess()) {
+                                fail(response, written.cause());
                             }
-                            connected
-                                    .channel()
-                                    .writeAndFlush(frame)
-                                    .addListener(
-                                            written -> {
-                                                outboundBytes.addAndGet(-size);
-                                                if (!written.isSuccess()) {
-                                                    fail(response, written.cause());
-                                                }
-                                            });
                         });
+    }
+
+    /** Called once both sides have agreed on a protocol version: the waiting frames go first. */
+    void handshakeDone(Channel established) {
+        synchronized (sendLock) {
+            if (waiting == null) {
+                return;
+            }
+            // senders block on the lock meanwhile, so nothing overtakes the waiting frames
+            for (Waiting next : waiting) {
+                write(established, next.frame, next.response);
+            }
+            waiting = null;
+            channel = established;
+        }
+    }
+
+    private static final class Waiting {
+        private final Frame frame;
+        @Nullable private final CompletableFuture<Object> response;
+
+        private Waiting(Frame frame, @Nullable CompletableFuture<Object> response) {
+            this.frame = frame;
+            this.response = response;
+        }
     }
 
     /** Completes the request a response frame belongs to. Late responses are dropped. */
@@ -190,7 +228,21 @@ final class Connection {
 
     /** Called once the channel is gone, or could not be established. */
     void close(@Nullable Throwable cause) {
-        closed = true;
+        final ArrayDeque<Waiting> unsent;
+        synchronized (sendLock) {
+            if (!closed) {
+                closeCause = cause;
+                closed = true;
+            }
+            unsent = waiting;
+            waiting = null;
+        }
+        if (unsent != null) {
+            for (Waiting next : unsent) {
+                outboundBytes.addAndGet(-next.frame.payload.length);
+            }
+        }
+        // includes the requests which never left
         for (CompletableFuture<Object> response : pending.values()) {
             fail(response, cause);
         }
@@ -198,13 +250,19 @@ final class Connection {
 
     private void fail(@Nullable CompletableFuture<Object> response, @Nullable Throwable cause) {
         if (response != null && !response.isDone()) {
-            final RecipientUnreachableException exception =
-                    new RecipientUnreachableException(
-                            service.getAddress() + ':' + service.getPort(),
-                            remoteHostPort,
-                            cause == null ? "connection closed" : String.valueOf(cause));
-            if (cause != null) {
-                exception.initCause(cause);
+            final Exception exception;
+            if (cause instanceof HandshakeException) {
+                // says what is wrong better than "unreachable" does
+                exception = (HandshakeException) cause;
+            } else {
+                exception =
+                        new RecipientUnreachableException(
+                                service.getAddress() + ':' + service.getPort(),
+                                remoteHostPort,
+                                cause == null ? "connection closed" : String.valueOf(cause));
+                if (cause != null) {
+                    exception.initCause(cause);
+                }
             }
             service.runDetached(() -> response.completeExceptionally(exception));
         }

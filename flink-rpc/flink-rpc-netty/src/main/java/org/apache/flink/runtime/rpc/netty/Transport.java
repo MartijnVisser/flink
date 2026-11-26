@@ -30,7 +30,7 @@ import org.apache.flink.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.flink.shaded.netty4.io.netty.bootstrap.ServerBootstrap;
 import org.apache.flink.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.flink.shaded.netty4.io.netty.channel.Channel;
-import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFuture;
+import org.apache.flink.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.flink.shaded.netty4.io.netty.channel.ChannelHandlerContext;
 import org.apache.flink.shaded.netty4.io.netty.channel.ChannelInitializer;
 import org.apache.flink.shaded.netty4.io.netty.channel.ChannelOption;
@@ -52,10 +52,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -200,50 +196,54 @@ final class Transport {
                         return existing;
                     }
                     final Connection connection = new Connection(service, hostPort);
-                    final ChannelFuture channelFuture =
-                            bootstrap
-                                    .clone()
-                                    .handler(
-                                            new ChannelInitializer<Channel>() {
-                                                @Override
-                                                protected void initChannel(Channel channel) {
-                                                    channels.add(channel);
-                                                    initPipeline(
-                                                            channel,
-                                                            connection,
-                                                            url.host,
-                                                            url.port);
+                    bootstrap
+                            .clone()
+                            .handler(
+                                    new ChannelInitializer<Channel>() {
+                                        @Override
+                                        protected void initChannel(Channel channel) {
+                                            channels.add(channel);
+                                            initPipeline(channel, connection, url.host, url.port);
+                                        }
+                                    })
+                            .connect(url.host, url.port)
+                            .addListener(
+                                    (ChannelFutureListener)
+                                            connected -> {
+                                                if (connected.isSuccess()) {
+                                                    // calls wait in the connection for the answer
+                                                    connected
+                                                            .channel()
+                                                            .writeAndFlush(hello())
+                                                            .addListener(
+                                                                    ChannelFutureListener
+                                                                            .FIRE_EXCEPTION_ON_FAILURE);
+                                                } else {
+                                                    LOG.debug(
+                                                            "Could not connect to {}.",
+                                                            hostPort,
+                                                            connected.cause());
+                                                    connections.remove(hostPort, connection);
+                                                    connection.close(connected.cause());
                                                 }
-                                            })
-                                    .connect(url.host, url.port);
-                    connection.setChannelFuture(channelFuture);
-                    connection.send(new Frame(Frame.HELLO, 0L, service.getId(), new byte[0]), null);
-                    channelFuture.addListener(
-                            connected -> {
-                                if (!connected.isSuccess()) {
-                                    LOG.debug(
-                                            "Could not connect to {}.",
-                                            hostPort,
-                                            connected.cause());
-                                    connections.remove(hostPort, connection);
-                                    connection.close(connected.cause());
-                                }
-                            });
+                                            });
                     return connection;
                 });
     }
 
+    private Frame hello() {
+        return new Frame(Frame.HELLO, 0L, service.getId(), ProtocolVersions.SUPPORTED.toBytes());
+    }
+
     /** Asks the remote service whether it has the endpoint and whether it supports the gateway. */
     CompletableFuture<String> handshake(NettyRpcUrl url, Class<?> gateway, String address) {
-        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(bytes)) {
-            out.writeInt(NettyRpcService.VERSION);
-            out.writeUTF(gateway.getName());
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        }
         final CompletableFuture<Object> response = new CompletableFuture<>();
-        connection(url).request(Frame.CONNECT, url.endpointName, bytes.toByteArray(), response);
+        connection(url)
+                .request(
+                        Frame.CONNECT,
+                        url.endpointName,
+                        gateway.getName().getBytes(StandardCharsets.UTF_8),
+                        response);
         service.timeoutAfter(response, configuration.askTimeout, address);
         return response.handle(
                 (incarnation, failure) -> {
@@ -316,6 +316,9 @@ final class Transport {
         @Nullable private volatile String peerId;
         private volatile Channel channel;
 
+        /** The protocol version both sides agreed on; 0 until the handshake is done. */
+        private volatile int version;
+
         private ChannelHandler(@Nullable Connection connection) {
             this.connection = connection;
         }
@@ -335,13 +338,10 @@ final class Transport {
         }
 
         @Override
-        protected void channelRead0(ChannelHandlerContext ctx, Frame frame) {
-            if (frame.type == Frame.HELLO) {
-                peerId = frame.name;
-                final CompletableFuture<Void> previous = peers.put(frame.name, drained);
-                if (previous != null) {
-                    previousConnectionDrained = previous;
-                }
+        protected void channelRead0(ChannelHandlerContext ctx, Frame frame)
+                throws HandshakeException {
+            if (version == 0) {
+                handleHello(frame);
             } else if (frame.isRequest()) {
                 if (inboundBytes.addAndGet(frame.payload.length)
                         > configuration.inboundHighWaterMark) {
@@ -354,6 +354,35 @@ final class Transport {
             } else if (connection != null) {
                 service.runDetached(() -> handleResponse(frame));
             }
+        }
+
+        private void handleHello(Frame frame) throws HandshakeException {
+            if (frame.type != Frame.HELLO) {
+                throw new HandshakeException(
+                        "The first frame of an RPC connection must announce the protocol versions.");
+            }
+            final ProtocolVersions peerVersions = ProtocolVersions.fromBytes(frame.payload);
+            final String peer = "the RPC service at " + channel.remoteAddress();
+            if (connection != null) {
+                // a failure reaches the waiting calls through exceptionCaught
+                version = ProtocolVersions.SUPPORTED.negotiate(peerVersions, peer);
+                connection.handshakeDone(channel);
+                return;
+            }
+            try {
+                version = ProtocolVersions.SUPPORTED.negotiate(peerVersions, peer);
+            } catch (HandshakeException e) {
+                LOG.warn("Rejecting an RPC connection. {}", e.getMessage());
+                // the answer lets the dialing side report both ranges
+                channel.writeAndFlush(hello()).addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
+            peerId = frame.name;
+            final CompletableFuture<Void> previous = peers.put(frame.name, drained);
+            if (previous != null) {
+                previousConnectionDrained = previous;
+            }
+            channel.writeAndFlush(hello());
         }
 
         @Override
@@ -461,15 +490,9 @@ final class Transport {
             }
         }
 
-        private void handleConnect(Frame frame) throws IOException {
+        private void handleConnect(Frame frame) {
             final Envelope.Responder responder = responder(frame.id);
-            final int version;
-            final String gatewayName;
-            try (DataInputStream in =
-                    new DataInputStream(new ByteArrayInputStream(frame.payload))) {
-                version = in.readInt();
-                gatewayName = in.readUTF();
-            }
+            final String gatewayName = new String(frame.payload, StandardCharsets.UTF_8);
             final EndpointActor actor = service.lookup(frame.name);
             if (actor == null) {
                 responder.failure(
@@ -479,12 +502,6 @@ final class Transport {
                                         + " at "
                                         + service.addressOf(frame.name)
                                         + '.'));
-            } else if (version != NettyRpcService.VERSION) {
-                responder.failure(
-                        new HandshakeException(
-                                String.format(
-                                        "Version mismatch between source (%s) and target (%s) rpc component. Please verify that all components have the same version.",
-                                        version, NettyRpcService.VERSION)));
             } else if (!NettyRpcService.supportsGateway(actor, gatewayName, flinkClassLoader)) {
                 responder.failure(
                         new HandshakeException(

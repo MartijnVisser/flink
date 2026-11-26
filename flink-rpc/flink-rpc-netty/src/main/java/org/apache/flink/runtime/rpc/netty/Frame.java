@@ -34,7 +34,11 @@ final class Frame {
     static final byte RESPONSE = 5;
     static final byte FAILURE = 6;
 
-    /** First frame of a connection; the name identifies the connecting RPC service. */
+    /**
+     * First frame in each direction of a connection, sent by the dialing side and answered by the
+     * accepting side. The name identifies the sending RPC service, the payload is the range of
+     * {@link ProtocolVersions} it speaks. This frame is the same in every protocol version.
+     */
     static final byte HELLO = 7;
 
     private static final byte[] EMPTY = new byte[0];
