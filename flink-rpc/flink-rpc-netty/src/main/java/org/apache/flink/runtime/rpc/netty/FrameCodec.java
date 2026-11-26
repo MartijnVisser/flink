@@ -37,10 +37,11 @@ final class FrameCodec extends MessageToMessageCodec<ByteBuf, Frame> {
     @Override
     protected void encode(ChannelHandlerContext ctx, Frame frame, List<Object> out) {
         final byte[] name = frame.name.getBytes(StandardCharsets.UTF_8);
-        final int headerLength = 1 + 8 + 2 + name.length;
+        final int headerLength = 1 + 1 + 8 + 2 + name.length;
         final ByteBuf header = ctx.alloc().buffer(LENGTH_FIELD_BYTES + headerLength);
         header.writeInt(headerLength + frame.payload.length);
         header.writeByte(frame.type);
+        header.writeByte(frame.encoding);
         header.writeLong(frame.id);
         header.writeShort(name.length);
         header.writeBytes(name);
@@ -53,11 +54,12 @@ final class FrameCodec extends MessageToMessageCodec<ByteBuf, Frame> {
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
         final byte type = in.readByte();
+        final byte encoding = in.readByte();
         final long id = in.readLong();
         final byte[] name = new byte[in.readUnsignedShort()];
         in.readBytes(name);
         final byte[] payload = new byte[in.readableBytes()];
         in.readBytes(payload);
-        out.add(new Frame(type, id, new String(name, StandardCharsets.UTF_8), payload));
+        out.add(new Frame(type, encoding, id, new String(name, StandardCharsets.UTF_8), payload));
     }
 }

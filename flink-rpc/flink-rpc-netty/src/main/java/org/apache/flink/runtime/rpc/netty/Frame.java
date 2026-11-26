@@ -19,8 +19,11 @@
 package org.apache.flink.runtime.rpc.netty;
 
 /**
- * One message on the wire: {@code int length | byte type | long id | short nameLength | name |
- * payload}. The id correlates a response with its request; the name is the target endpoint.
+ * One message on the wire: {@code int length | byte type | byte encoding | long id | short
+ * nameLength | name | payload}. The id correlates a response with its request; the name is the
+ * target endpoint. The encoding says how the payload of a call ({@link #ASK}, {@link #TELL}) or of
+ * its outcome ({@link #RESPONSE}, {@link #FAILURE}) is serialized, so that a receiver never has to
+ * guess; the payload of the other frames is fixed by the protocol version.
  */
 final class Frame {
 
@@ -41,15 +44,24 @@ final class Frame {
      */
     static final byte HELLO = 7;
 
+    /** The only payload encoding so far: Java serialization. */
+    static final byte JAVA_SERIALIZATION = 1;
+
     private static final byte[] EMPTY = new byte[0];
 
     final byte type;
+    final byte encoding;
     final long id;
     final String name;
     final byte[] payload;
 
     Frame(byte type, long id, String name, byte[] payload) {
+        this(type, JAVA_SERIALIZATION, id, name, payload);
+    }
+
+    Frame(byte type, byte encoding, long id, String name, byte[] payload) {
         this.type = type;
+        this.encoding = encoding;
         this.id = id;
         this.name = name;
         this.payload = payload;
@@ -57,6 +69,11 @@ final class Frame {
 
     static Frame empty(byte type, long id) {
         return new Frame(type, id, "", EMPTY);
+    }
+
+    /** Whether this side can read the payload of a call or of its outcome. */
+    boolean hasKnownEncoding() {
+        return encoding == JAVA_SERIALIZATION;
     }
 
     boolean isRequest() {

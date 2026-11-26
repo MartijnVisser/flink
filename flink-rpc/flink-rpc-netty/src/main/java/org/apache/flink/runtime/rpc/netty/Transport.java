@@ -424,7 +424,15 @@ final class Transport {
 
         private void handleResponse(Frame frame) {
             try {
-                if (frame.type == Frame.FAILURE) {
+                if (frame.type != Frame.CONNECT_OK && !frame.hasKnownEncoding()) {
+                    connection.complete(
+                            frame.id,
+                            null,
+                            new RpcException(
+                                    "Could not read the RPC response: unknown payload encoding "
+                                            + frame.encoding
+                                            + '.'));
+                } else if (frame.type == Frame.FAILURE) {
                     final Throwable failure =
                             InstantiationUtil.deserializeObject(frame.payload, flinkClassLoader);
                     connection.complete(frame.id, null, failure);
@@ -457,6 +465,26 @@ final class Transport {
                 }
                 final Envelope.Responder responder =
                         frame.type == Frame.ASK ? responder(frame.id) : null;
+                if (!frame.hasKnownEncoding()) {
+                    // only this call is lost; the frame boundaries do not depend on the encoding
+                    if (responder != null) {
+                        responder.failure(
+                                new RpcException(
+                                        "Could not read the RPC sent to "
+                                                + frame.name
+                                                + ": unknown payload encoding "
+                                                + frame.encoding
+                                                + '.'));
+                    } else {
+                        LOG.warn(
+                                "Dropping a one-way RPC sent to {} by {}: unknown payload encoding {}.",
+                                frame.name,
+                                channel.remoteAddress(),
+                                frame.encoding);
+                    }
+                    release(size);
+                    return;
+                }
                 final EndpointActor actor = service.lookupIncarnation(frame.name);
                 if (actor == null) {
                     if (responder != null) {

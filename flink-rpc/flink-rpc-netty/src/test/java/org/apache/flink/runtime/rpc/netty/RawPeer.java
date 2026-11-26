@@ -39,6 +39,8 @@ final class RawPeer implements Closeable {
 
     private static final int READ_TIMEOUT_MILLIS = 10_000;
 
+    static final byte JAVA_SERIALIZATION = 1;
+
     private final Socket socket;
     private final DataInputStream in;
     private final DataOutputStream out;
@@ -63,9 +65,14 @@ final class RawPeer implements Closeable {
     }
 
     void send(byte type, long id, String name, byte[] payload) throws IOException {
+        send(type, JAVA_SERIALIZATION, id, name, payload);
+    }
+
+    void send(byte type, byte encoding, long id, String name, byte[] payload) throws IOException {
         final byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
-        out.writeInt(1 + 8 + 2 + nameBytes.length + payload.length);
+        out.writeInt(1 + 1 + 8 + 2 + nameBytes.length + payload.length);
         out.writeByte(type);
+        out.writeByte(encoding);
         out.writeLong(id);
         out.writeShort(nameBytes.length);
         out.write(nameBytes);
@@ -83,12 +90,13 @@ final class RawPeer implements Closeable {
             return null;
         }
         final byte type = in.readByte();
+        final byte encoding = in.readByte();
         final long id = in.readLong();
         final byte[] name = new byte[in.readUnsignedShort()];
         in.readFully(name);
-        final byte[] payload = new byte[length - 1 - 8 - 2 - name.length];
+        final byte[] payload = new byte[length - 1 - 1 - 8 - 2 - name.length];
         in.readFully(payload);
-        return new Frame(type, id, new String(name, StandardCharsets.UTF_8), payload);
+        return new Frame(type, encoding, id, new String(name, StandardCharsets.UTF_8), payload);
     }
 
     @Override
