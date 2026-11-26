@@ -85,6 +85,11 @@ final class Transport {
      */
     private final Map<String, CompletableFuture<Void>> peers = new ConcurrentHashMap<>();
 
+    private final ConnectionLossLog lossLog = new ConnectionLossLog(System::nanoTime);
+
+    /** Set when this side closes its connections, which is then not worth a report. */
+    private volatile boolean closing;
+
     private final Bootstrap bootstrap;
     @Nullable private final SslContext clientSslContext;
     @Nullable private final SslContext serverSslContext;
@@ -219,10 +224,13 @@ final class Transport {
                                                                     ChannelFutureListener
                                                                             .FIRE_EXCEPTION_ON_FAILURE);
                                                 } else {
-                                                    LOG.debug(
-                                                            "Could not connect to {}.",
-                                                            hostPort,
-                                                            connected.cause());
+                                                    if (!closing) {
+                                                        lossLog.report(
+                                                                hostPort,
+                                                                "Could not connect to the RPC service at",
+                                                                hostPort,
+                                                                connected.cause());
+                                                    }
                                                     connections.remove(hostPort, connection);
                                                     connection.close(connected.cause());
                                                 }
@@ -266,6 +274,7 @@ final class Transport {
     private static final long SHUTDOWN_DRAIN_SECONDS = 5L;
 
     CompletableFuture<Void> close() {
+        closing = true;
         final CompletableFuture<Void> closed = new CompletableFuture<>();
         // calls made before the close are sent, unless their serialization takes too long
         final CompletableFuture<?>[] drained =
@@ -318,6 +327,9 @@ final class Transport {
 
         /** The protocol version both sides agreed on; 0 until the handshake is done. */
         private volatile int version;
+
+        /** What broke the connection, if anything did; only used by the I/O thread. */
+        @Nullable private Throwable failure;
 
         private ChannelHandler(@Nullable Connection connection) {
             this.connection = connection;
@@ -394,17 +406,43 @@ final class Transport {
                 connections.remove(connection.getRemoteHostPort(), connection);
                 connection.close(null);
             }
+            reportLoss();
             ctx.fireChannelInactive();
         }
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             LOG.debug("Closing RPC connection {} after an error.", ctx.channel(), cause);
+            if (failure == null) {
+                failure = cause;
+            }
             if (connection != null) {
                 connections.remove(connection.getRemoteHostPort(), connection);
                 connection.close(cause);
             }
             ctx.close();
+        }
+
+        private void reportLoss() {
+            if (closing) {
+                return;
+            }
+            if (connection != null) {
+                lossLog.report(
+                        connection.getRemoteHostPort(),
+                        "Lost the RPC connection to",
+                        connection.getRemoteHostPort(),
+                        failure);
+            } else if (peerId != null) {
+                lossLog.report(
+                        peerId, "Lost the RPC connection from", channel.remoteAddress(), failure);
+            } else {
+                // not a peer: a port probe, or a dialer whose protocol versions were rejected
+                LOG.debug(
+                        "Connection from {} closed before the handshake.",
+                        channel.remoteAddress(),
+                        failure);
+            }
         }
 
         private void release(int size) {
