@@ -46,6 +46,7 @@ import org.apache.flink.shaded.netty4.io.netty.handler.codec.LengthFieldBasedFra
 import org.apache.flink.shaded.netty4.io.netty.handler.flush.FlushConsolidationHandler;
 import org.apache.flink.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.flink.shaded.netty4.io.netty.handler.ssl.SslHandler;
+import org.apache.flink.shaded.netty4.io.netty.util.NetUtil;
 import org.apache.flink.shaded.netty4.io.netty.util.concurrent.GlobalEventExecutor;
 
 import org.slf4j.Logger;
@@ -238,8 +239,14 @@ final class Transport {
                         url.hostPort,
                         (hostPort, known) -> known != null && !known.isClosed() ? known : fresh);
         if (current == fresh) {
-            // the lookup of a host name can block, and an I/O thread serves many connections
-            service.runDetached(() -> dial(fresh, url));
+            if (NetUtil.isValidIpV4Address(url.host) || NetUtil.isValidIpV6Address(url.host)) {
+                // nothing to look up, so nothing to wait for behind the lookups of other hosts
+                dial(fresh, url);
+            } else {
+                // the lookup of a host name can block: it gets neither an I/O thread, which
+                // serves many connections, nor a dispatcher thread, which the endpoints need
+                service.runLookup(() -> dial(fresh, url));
+            }
         }
         return current;
     }

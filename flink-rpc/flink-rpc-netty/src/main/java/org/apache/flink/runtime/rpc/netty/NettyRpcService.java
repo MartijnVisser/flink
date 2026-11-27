@@ -50,10 +50,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -71,11 +73,22 @@ public class NettyRpcService implements RpcService {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyRpcService.class);
 
+    /** Lookups of host names in flight at a time; further ones wait for a free thread. */
+    static final int RESOLVER_THREADS = 4;
+
     private final Object lock = new Object();
     private final NettyRpcConfiguration configuration;
     private final ClassLoader flinkClassLoader = RpcService.class.getClassLoader();
     private final ExecutorService dispatcher;
     private final ScheduledThreadPoolExecutor timer;
+
+    /**
+     * Looks up the host names of the services this one dials. A lookup can block, so it has
+     * threads of its own: an I/O thread serves many connections, and the dispatcher runs the
+     * endpoints.
+     */
+    private final ThreadPoolExecutor resolver;
+
     private final ScheduledExecutor scheduledExecutor;
     private final Map<String, EndpointActor> endpoints = new ConcurrentHashMap<>();
     private final CompletableFuture<Void> terminationFuture = new CompletableFuture<>();
@@ -107,6 +120,16 @@ public class NettyRpcService implements RpcService {
         this.timer.setRemoveOnCancelPolicy(true);
         // one thread that lives exactly as long as the service, also for one without a network
         this.timer.prestartCoreThread();
+        this.resolver =
+                new ThreadPoolExecutor(
+                        RESOLVER_THREADS,
+                        RESOLVER_THREADS,
+                        10L,
+                        TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(),
+                        threadFactory(componentName + "-rpc-resolver"));
+        // its threads only live while there are lookups
+        this.resolver.allowCoreThreadTimeOut(true);
         this.scheduledExecutor = new DispatchingScheduledExecutor(timer, dispatcher);
         if (externalAddress == null) {
             this.transport = null;
@@ -225,6 +248,18 @@ public class NettyRpcService implements RpcService {
             dispatcher.execute(runnable);
         } catch (RejectedExecutionException e) {
             runnable.run();
+        }
+    }
+
+    /**
+     * Runs a task that looks up a host name on a thread for lookups, or in the calling thread once
+     * the service has stopped.
+     */
+    void runLookup(Runnable lookup) {
+        try {
+            resolver.execute(lookup);
+        } catch (RejectedExecutionException e) {
+            lookup.run();
         }
     }
 
@@ -486,6 +521,9 @@ public class NettyRpcService implements RpcService {
                                     (alsoIgnored, transportFailure) -> {
                                         timer.shutdownNow();
                                         dispatcher.shutdown();
+                                        // lookups that are waiting still run, so that the
+                                        // calls behind them fail
+                                        resolver.shutdown();
                                         final Thread completer =
                                                 new Thread(
                                                         () -> {
