@@ -137,23 +137,45 @@ public class NettyRpcService implements RpcService {
             this.port = -1;
             this.hostPort = null;
         } else {
+            final Transport bound;
             try {
-                this.transport =
-                        new Transport(this, configuration, componentName, bindAddress, bindPort);
+                bound = new Transport(this, configuration, componentName, bindAddress, bindPort);
             } catch (Throwable t) {
-                timer.shutdownNow();
+                stopAfterFailedStart(null);
                 throw t;
             }
+            final int servicePort = externalPort == 0 ? bound.getPort() : externalPort;
+            final String normalizedHostPort;
+            try {
+                // rejects an address that is neither a host name nor an IP address
+                normalizedHostPort =
+                        org.apache.flink.util.NetUtils.unresolvedHostAndPortToNormalizedString(
+                                externalAddress, servicePort);
+            } catch (Throwable t) {
+                stopAfterFailedStart(bound);
+                throw t;
+            }
+            this.transport = bound;
             this.address = externalAddress;
-            this.port = externalPort == 0 ? transport.getPort() : externalPort;
-            this.hostPort =
-                    org.apache.flink.util.NetUtils.unresolvedHostAndPortToNormalizedString(
-                            externalAddress, port);
+            this.port = servicePort;
+            this.hostPort = normalizedHostPort;
         }
         LOG.info(
                 "Started RPC service {}at {}.",
                 transport == null ? "(local only) " : "",
                 addressOf(""));
+    }
+
+    /**
+     * Ends what the constructor has started. The threads of the service are not daemons, so a
+     * service that failed to start would keep the JVM alive, and its port bound.
+     */
+    private void stopAfterFailedStart(@Nullable Transport bound) {
+        timer.shutdownNow();
+        resolver.shutdown();
+        if (bound != null) {
+            bound.close();
+        }
     }
 
     /**

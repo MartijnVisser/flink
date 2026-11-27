@@ -19,6 +19,7 @@
 package org.apache.flink.runtime.rpc.netty;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.IllegalConfigurationException;
 import org.apache.flink.core.testutils.CommonTestUtils;
 import org.apache.flink.runtime.rpc.netty.NettyRpcTestUtils.EchoEndpoint;
 import org.apache.flink.runtime.rpc.netty.NettyRpcTestUtils.EchoGateway;
@@ -27,7 +28,10 @@ import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -35,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that the threads of an RPC service keep a JVM alive while the service runs, and that
@@ -81,6 +86,42 @@ class ThreadLifetimeTest {
         service.closeAsync().get(30, TimeUnit.SECONDS);
 
         waitUntilNoThreadIsLeft(name);
+    }
+
+    @Test
+    void serviceThatFailsToStartLeavesNoThreadAndNoPortBehind() throws Exception {
+        final String name = "failed-start";
+        final int port;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            port = socket.getLocalPort();
+        }
+
+        // the port is bound before the address is found not to be a host name
+        assertThatThrownBy(
+                        () ->
+                                new NettyRpcSystem()
+                                        .remoteServiceBuilder(
+                                                new Configuration(),
+                                                "localhost.",
+                                                String.valueOf(port))
+                                        .withBindAddress("localhost")
+                                        .withComponentName(name)
+                                        .createAndStart())
+                .isInstanceOf(IllegalConfigurationException.class);
+
+        waitUntilNoThreadIsLeft(name);
+        CommonTestUtils.waitUtil(
+                () -> canBind(port),
+                Duration.ofSeconds(30),
+                "The port of the service that failed to start is still bound.");
+    }
+
+    private static boolean canBind(int port) {
+        try (ServerSocket socket = new ServerSocket(port, 1, InetAddress.getLoopbackAddress())) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     @Test

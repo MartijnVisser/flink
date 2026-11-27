@@ -187,10 +187,11 @@ public class NettyRpcSystem implements RpcSystem {
                             externalPort,
                             bindAddress,
                             bindPort == null ? externalPort : bindPort);
-                } catch (Exception e) {
+                } catch (Throwable t) {
+                    // an Error as well: the threads of the dispatcher are not daemons
                     dispatcher.shutdownNow();
-                    if (!(e instanceof BindException)) {
-                        throw e;
+                    if (!(t instanceof BindException)) {
+                        throw t;
                     } // else try the next port
                 }
             }
