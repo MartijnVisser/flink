@@ -58,7 +58,7 @@ class HandshakeTest {
 
             final Frame hello = peer.receive();
             assertThat(hello.type).isEqualTo(Frame.HELLO);
-            assertThat(hello.payload).startsWith(RawPeer.versions(1, 1));
+            assertThat(hello.payload).isEqualTo(RawPeer.versions(1, 1));
 
             peer.send(
                     Frame.CONNECT,
@@ -78,7 +78,7 @@ class HandshakeTest {
 
             final Frame hello = peer.receive();
             assertThat(hello.type).isEqualTo(Frame.HELLO);
-            assertThat(hello.payload).startsWith(RawPeer.versions(1, 1));
+            assertThat(hello.payload).isEqualTo(RawPeer.versions(1, 1));
             assertThat(peer.receive()).isNull();
         }
     }
@@ -127,7 +127,7 @@ class HandshakeTest {
                     .hasMessageContaining("this side speaks versions 1 to 1")
                     .hasMessageContaining("speaks versions 2 to 3");
             assertThat(receivedHello.get(30, TimeUnit.SECONDS).payload)
-                    .startsWith(RawPeer.versions(1, 1));
+                    .isEqualTo(RawPeer.versions(1, 1));
             testDone.complete(null);
         }
     }

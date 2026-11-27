@@ -59,23 +59,16 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The network side of a {@link NettyRpcService}: a server that accepts connections from other RPC
- * services and one {@link Connection} per remote service for the requests of this service.
- * Responses travel back on the connection their request came on.
- *
- * <p>Two services share one connection ({@link NettyRpcConfiguration#SHARED_CONNECTIONS}): a
- * service that has been dialed sends its own requests on that connection instead of dialing back.
- * If both dial at the same time, the connection dialed by the service with the smaller address is
- * kept. Without sharing each service dials for its own requests.
+ * services and one outgoing {@link Connection} per remote service. Requests travel on the
+ * connection of the service that makes them, responses travel back on the same connection.
  */
 final class Transport {
 
@@ -91,9 +84,9 @@ final class Transport {
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
 
     /**
-     * Per remote service, the point at which the requests it sent on its earlier connections have
-     * all been handled. The requests of its next connection wait for it, so that they cannot
-     * overtake requests that arrived on an earlier connection.
+     * Per connecting service, the point at which the requests of its latest connection have all
+     * been handled. A new connection of that service waits for it, so that a reconnect cannot
+     * overtake requests that arrived on the old connection.
      */
     private final Map<String, CompletableFuture<Void>> peers = new ConcurrentHashMap<>();
 
@@ -104,13 +97,6 @@ final class Transport {
 
     private volatile FunctionWithException<String, InetAddress, UnknownHostException> hostResolver =
             InetAddress::getByName;
-
-    /**
-     * How long a connection of a peer is kept waiting for the dial of this side, see {@link
-     * Frame#HELLO_WAIT}. A dial normally takes a few round trips; after a second it has at least
-     * lost its first packet.
-     */
-    private volatile long parkMillis = 1000L;
 
     private final Bootstrap bootstrap;
     @Nullable private final SslContext clientSslContext;
@@ -255,10 +241,6 @@ final class Transport {
         try {
             final InetSocketAddress address =
                     new InetSocketAddress(hostResolver.apply(url.host), url.port);
-            if (connection.isEstablished() || connection.isClosed()) {
-                // the connection of the peer was taken during the lookup
-                return;
-            }
             bootstrap
                     .clone()
                     .handler(
@@ -273,51 +255,31 @@ final class Transport {
                     .addListener(
                             (ChannelFutureListener)
                                     connected -> {
-                                        if (!connected.isSuccess()) {
-                                            dialFailed(connection, connected.cause());
-                                        } else if (connection.isEstablished()
-                                                || connection.isClosed()) {
-                                            // the connection of the peer was taken meanwhile
-                                            connected.channel().close();
-                                        } else {
+                                        if (connected.isSuccess()) {
                                             // calls wait in the connection for the answer
                                             connected
                                                     .channel()
-                                                    .writeAndFlush(dialHello())
+                                                    .writeAndFlush(hello())
                                                     .addListener(
                                                             ChannelFutureListener
                                                                     .FIRE_EXCEPTION_ON_FAILURE);
+                                        } else {
+                                            connectFailed(connection, connected.cause());
                                         }
                                     });
         } catch (Throwable t) {
             // also an unknown host; nothing may escape to the dispatcher, which would end the JVM
-            dialFailed(connection, t);
+            connectFailed(connection, t);
         }
     }
 
-    /** Called for a dial that did not get as far as a finished handshake. */
-    private void dialFailed(Connection connection, @Nullable Throwable cause) {
-        // nothing is lost if the connection of the peer is used instead
-        if (connection.dialFailed(cause)) {
-            final String hostPort = connection.getRemoteHostPort();
-            if (!closing) {
-                lossLog.report(
-                        hostPort, "Could not connect to the RPC service at", hostPort, cause);
-            }
-            connections.remove(hostPort, connection);
+    private void connectFailed(Connection connection, Throwable cause) {
+        final String hostPort = connection.getRemoteHostPort();
+        if (!closing) {
+            lossLog.report(hostPort, "Could not connect to the RPC service at", hostPort, cause);
         }
-    }
-
-    @VisibleForTesting
-    void setParkMillis(long parkMillis) {
-        this.parkMillis = parkMillis;
-    }
-
-    /** The number of connections to other services, in either direction. */
-    @VisibleForTesting
-    int getOpenConnections() {
-        // all channels but the one of the server
-        return channels.size() - 1;
+        connections.remove(hostPort, connection);
+        connection.close(cause);
     }
 
     @VisibleForTesting
@@ -326,18 +288,8 @@ final class Transport {
         this.hostResolver = resolver;
     }
 
-    /** The first frame of a dial; the own address is the offer to share the connection. */
-    private Frame dialHello() {
-        final String ownAddress = configuration.sharedConnections ? service.getHostPort() : null;
-        return hello(
-                ownAddress == null ? new byte[0] : ownAddress.getBytes(StandardCharsets.UTF_8));
-    }
-
-    private Frame hello(byte... afterVersions) {
-        final byte[] versions = ProtocolVersions.SUPPORTED.toBytes();
-        final byte[] payload = Arrays.copyOf(versions, versions.length + afterVersions.length);
-        System.arraycopy(afterVersions, 0, payload, versions.length, afterVersions.length);
-        return new Frame(Frame.HELLO, 0L, service.getId(), payload);
+    private Frame hello() {
+        return new Frame(Frame.HELLO, 0L, service.getId(), ProtocolVersions.SUPPORTED.toBytes());
     }
 
     /** Asks the remote service whether it has the endpoint and whether it supports the gateway. */
@@ -409,37 +361,17 @@ final class Transport {
     }
 
     /** Handles the frames of one channel, in either direction. */
-    private final class ChannelHandler extends SimpleChannelInboundHandler<Frame>
-            implements Connection.Waiter {
+    private final class ChannelHandler extends SimpleChannelInboundHandler<Frame> {
 
-        /** Whether this side dialed the channel. */
-        private final boolean dialed;
-
-        /**
-         * The connection whose requests travel on this channel: the one this channel was dialed
-         * for, or the one that shares a channel which the peer dialed. Null for a channel of the
-         * peer that only carries its requests.
-         */
-        @Nullable private volatile Connection connection;
-
-        /** The dial of this side whose outcome this channel of the peer waits for. */
-        @Nullable private Connection parkedOn;
-
-        /** Whether the peer has been told that it may send its requests on this channel. */
-        private boolean answered;
+        /** Null for channels accepted by the server. */
+        @Nullable private final Connection connection;
 
         private final AtomicLong inboundBytes = new AtomicLong();
         private Mailbox<Frame> requests;
         private final CompletableFuture<Void> drained = new CompletableFuture<>();
         private volatile CompletableFuture<Void> previousConnectionDrained =
                 CompletableFuture.completedFuture(null);
-
-        /** The service at the other end, as named in its {@link Frame#HELLO}. */
-        private String peerName;
-
-        /** The peer name, once this channel is known to carry requests of the peer. */
         @Nullable private volatile String peerId;
-
         private volatile Channel channel;
 
         /** The protocol version both sides agreed on; 0 until the handshake is done. */
@@ -449,7 +381,6 @@ final class Transport {
         @Nullable private Throwable failure;
 
         private ChannelHandler(@Nullable Connection connection) {
-            this.dialed = connection != null;
             this.connection = connection;
         }
 
@@ -498,10 +429,6 @@ final class Transport {
             if (version == 0) {
                 handleHello(frame);
             } else if (frame.isRequest()) {
-                if (peerId == null) {
-                    // the peer starts to use a channel that this side dialed
-                    registerRequests();
-                }
                 if (inboundBytes.addAndGet(frame.payload.length)
                         > configuration.inboundHighWaterMark) {
                     // stop reading until the endpoints have caught up; the sender's TCP window
@@ -522,24 +449,10 @@ final class Transport {
             }
             final ProtocolVersions peerVersions = ProtocolVersions.fromBytes(frame.payload);
             final String peer = "the RPC service at " + channel.remoteAddress();
-            final boolean hasMore = frame.payload.length > ProtocolVersions.BYTES;
-            if (dialed) {
-                final Connection dialing = connection;
-                if (dialing.isEstablished() || dialing.isClosed()) {
-                    // the connection of the peer was taken instead of this one
-                    channel.close();
-                    return;
-                }
+            if (connection != null) {
                 // a failure reaches the waiting calls through exceptionCaught
-                final int negotiated = ProtocolVersions.SUPPORTED.negotiate(peerVersions, peer);
-                if (hasMore && frame.payload[ProtocolVersions.BYTES] == Frame.HELLO_WAIT) {
-                    return;
-                }
-                version = negotiated;
-                peerName = frame.name;
-                if (!dialing.handshakeDone(channel, null, false)) {
-                    channel.close();
-                }
+                version = ProtocolVersions.SUPPORTED.negotiate(peerVersions, peer);
+                connection.handshakeDone(channel);
                 return;
             }
             try {
@@ -547,159 +460,15 @@ final class Transport {
             } catch (HandshakeException e) {
                 LOG.warn("Rejecting an RPC connection. {}", e.getMessage());
                 // the answer lets the dialing side report both ranges
-                channel.writeAndFlush(hello(Frame.HELLO_GO))
-                        .addListener(ChannelFutureListener.CLOSE);
+                channel.writeAndFlush(hello()).addListener(ChannelFutureListener.CLOSE);
                 return;
             }
-            peerName = frame.name;
-            final String ownAddress = service.getHostPort();
-            if (configuration.sharedConnections && hasMore && ownAddress != null) {
-                answerOffer(
-                        ownAddress,
-                        new String(
-                                frame.payload,
-                                ProtocolVersions.BYTES,
-                                frame.payload.length - ProtocolVersions.BYTES,
-                                StandardCharsets.UTF_8));
-            } else {
-                accept(null);
+            peerId = frame.name;
+            final CompletableFuture<Void> previous = peers.put(frame.name, drained);
+            if (previous != null) {
+                previousConnectionDrained = previous;
             }
-        }
-
-        /** Decides whether this side sends its requests to the peer on this channel as well. */
-        private void answerOffer(String ownAddress, String peerAddress) {
-            while (true) {
-                final Connection known = connections.get(peerAddress);
-                if (known == null
-                        || known.isClosed()
-                        || (known.isEstablished() && known.isDialedByPeer())) {
-                    // there is no connection, or one that the peer had dialed earlier and has
-                    // replaced by this one
-                    final Connection shared = new Connection(service, peerAddress);
-                    if (known == null
-                            ? connections.putIfAbsent(peerAddress, shared) == null
-                            : connections.replace(peerAddress, known, shared)) {
-                        final Channel replaced = known == null ? null : known.channel();
-                        if (replaced != null) {
-                            replaced.close();
-                        }
-                        if (!accept(shared)) {
-                            accept(null);
-                        }
-                        return;
-                    }
-                } else if (known.isEstablished() || ownAddress.equals(peerAddress)) {
-                    // this side dialed earlier and keeps its connection for its requests
-                    accept(null);
-                    return;
-                } else if (ownAddress.compareTo(peerAddress) < 0) {
-                    // both sides are dialing: the connection of the smaller address is to be
-                    // the shared one, so the peer waits for the dial of this side
-                    if (known.park(this)) {
-                        parkedOn = known;
-                        channel.writeAndFlush(hello(Frame.HELLO_WAIT));
-                        // not for long: the connection of the peer works, and a dial that takes
-                        // this long has lost packets or will not arrive at all
-                        service.schedule(
-                                () -> stopWaitingFor(known), parkMillis, TimeUnit.MILLISECONDS);
-                        return;
-                    }
-                } else if (accept(known)) {
-                    // the dial of this side is not needed; it is closed when it is answered
-                    return;
-                }
-                // the dial of this side was settled meanwhile: look again
-            }
-        }
-
-        /**
-         * Lets the peer send its requests on this channel, and sends the requests of the given
-         * connection of this side on it as well.
-         *
-         * @return false if the connection cannot use this channel; nothing was answered then
-         */
-        private boolean accept(@Nullable Connection toShare) {
-            if (peerId == null) {
-                registerRequests();
-            }
-            final Frame go = answered ? null : hello(Frame.HELLO_GO);
-            if (toShare != null) {
-                if (!toShare.handshakeDone(channel, go, true)) {
-                    return false;
-                }
-                connection = toShare;
-            } else if (go != null) {
-                channel.writeAndFlush(go);
-            }
-            answered = true;
-            return true;
-        }
-
-        /** Puts the requests of the peer on this channel behind those of its earlier channels. */
-        private void registerRequests() {
-            peerId = peerName;
-            peers.compute(
-                    peerName,
-                    (name, earlier) -> {
-                        if (earlier == null) {
-                            return drained;
-                        }
-                        previousConnectionDrained = earlier;
-                        // all of them: a channel that the peer gave up unused must not hide the
-                        // one before it
-                        return CompletableFuture.allOf(earlier, drained);
-                    });
-        }
-
-        @Override
-        public void dialSucceeded() {
-            runInEventLoop(
-                    () -> {
-                        parkedOn = null;
-                        if (channel.isActive()) {
-                            accept(null);
-                        }
-                    },
-                    () -> {});
-        }
-
-        /** Lets the peer use its connection for its requests; both sides then have their own. */
-        private void stopWaitingFor(Connection slowDial) {
-            runInEventLoop(
-                    () -> {
-                        if (parkedOn == slowDial) {
-                            slowDial.unpark(this);
-                            parkedOn = null;
-                            if (channel.isActive()) {
-                                accept(null);
-                            }
-                        }
-                    },
-                    () -> {});
-        }
-
-        @Override
-        public void takeOver(Connection failedDial, @Nullable Throwable cause) {
-            runInEventLoop(
-                    () -> {
-                        parkedOn = null;
-                        if (!channel.isActive() || !accept(failedDial)) {
-                            // the peer may still use its channel for its own requests
-                            if (channel.isActive()) {
-                                accept(null);
-                            }
-                            dialFailed(failedDial, cause);
-                        }
-                    },
-                    () -> dialFailed(failedDial, cause));
-        }
-
-        private void runInEventLoop(Runnable action, Runnable ifShutDown) {
-            try {
-                channel.eventLoop().execute(action);
-            } catch (RejectedExecutionException e) {
-                ifShutDown.run();
-            }
+            channel.writeAndFlush(hello());
         }
 
         @Override
@@ -707,11 +476,10 @@ final class Transport {
             // requests that arrived before the close are still handled
             requests.offer(Frame.empty(Frame.DRAINED, 0L));
             service.schedule(() -> drained.complete(null), 30, TimeUnit.SECONDS);
-            if (parkedOn != null) {
-                parkedOn.unpark(this);
-                parkedOn = null;
+            if (connection != null) {
+                connections.remove(connection.getRemoteHostPort(), connection);
+                connection.close(null);
             }
-            connectionLost();
             reportLoss();
             ctx.fireChannelInactive();
         }
@@ -722,42 +490,30 @@ final class Transport {
             if (failure == null) {
                 failure = cause;
             }
-            connectionLost();
+            if (connection != null) {
+                connections.remove(connection.getRemoteHostPort(), connection);
+                connection.close(cause);
+            }
             ctx.close();
-        }
-
-        private void connectionLost() {
-            final Connection used = connection;
-            if (used == null) {
-                return;
-            }
-            if (used.uses(channel)) {
-                connections.remove(used.getRemoteHostPort(), used);
-                used.close(failure);
-            } else if (dialed) {
-                dialFailed(used, failure);
-            }
         }
 
         private void reportLoss() {
             if (closing) {
                 return;
             }
-            final Connection used = connection;
-            if (used != null && used.uses(channel)) {
+            if (connection != null) {
                 lossLog.report(
-                        used.getRemoteHostPort(),
+                        connection.getRemoteHostPort(),
                         "Lost the RPC connection to",
-                        used.getRemoteHostPort(),
+                        connection.getRemoteHostPort(),
                         failure);
-            } else if (!dialed && peerId != null) {
+            } else if (peerId != null) {
                 lossLog.report(
                         peerId, "Lost the RPC connection from", channel.remoteAddress(), failure);
             } else {
-                // a dial that failed, which is reported as such, or was not needed in the end; a
-                // port probe; or a dialer whose protocol versions were rejected
+                // not a peer: a port probe, or a dialer whose protocol versions were rejected
                 LOG.debug(
-                        "Connection with {} closed before it was used.",
+                        "Connection from {} closed before the handshake.",
                         channel.remoteAddress(),
                         failure);
             }
@@ -779,7 +535,6 @@ final class Transport {
         }
 
         private void handleResponse(Frame frame) {
-            final Connection connection = this.connection;
             try {
                 if (frame.type != Frame.CONNECT_OK && !frame.hasKnownEncoding()) {
                     connection.complete(
@@ -809,8 +564,7 @@ final class Transport {
             if (frame.type == Frame.DRAINED) {
                 drained.complete(null);
                 if (peerId != null) {
-                    peers.computeIfPresent(
-                            peerId, (name, streams) -> streams.isDone() ? null : streams);
+                    peers.remove(peerId, drained);
                 }
                 requests.close();
                 return;

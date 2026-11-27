@@ -35,11 +35,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 /**
- * The connection on which this RPC service sends its requests to one remote RPC service: one that
- * it dialed, or one that the remote service dialed and that both share. Requests are written in the
- * order they are made; those made while the connection is still being established wait until both
- * sides have agreed on a protocol version. Once the connection fails or closes every open request
- * fails and the connection is dropped, so that the next request dials again.
+ * The outgoing connection to one remote RPC service. Requests are written in the order they are
+ * made; those made while the connection is still being established wait until both sides have
+ * agreed on a protocol version. Once the connection fails or closes every open request fails and
+ * the connection is dropped, so that the next request dials again.
  */
 final class Connection {
 
@@ -63,12 +62,6 @@ final class Connection {
     /** Set once the handshake is done. */
     @Nullable private volatile Channel channel;
 
-    /** Whether {@link #channel} was dialed by the remote service. */
-    private volatile boolean dialedByPeer;
-
-    /** A connection of the remote service that waits for the outcome of this dial. */
-    @Nullable private Waiter waiter;
-
     private volatile boolean closed;
     @Nullable private volatile Throwable closeCause;
 
@@ -83,24 +76,6 @@ final class Connection {
 
     boolean isClosed() {
         return closed;
-    }
-
-    boolean isEstablished() {
-        return channel != null;
-    }
-
-    /** Whether the requests travel on a connection which the remote service dialed. */
-    boolean isDialedByPeer() {
-        return dialedByPeer;
-    }
-
-    boolean uses(Channel candidate) {
-        return channel == candidate;
-    }
-
-    @Nullable
-    Channel channel() {
-        return channel;
     }
 
     long getOutboundBytes() {
@@ -214,98 +189,19 @@ final class Connection {
                         });
     }
 
-    /**
-     * Called once both sides have agreed on a protocol version and on the channel to use. The given
-     * frame, if any, and then the waiting frames are written before anything else.
-     *
-     * @return false if the connection has been established or closed before
-     */
-    boolean handshakeDone(Channel established, @Nullable Frame first, boolean dialedByPeer) {
-        final Waiter notNeeded;
+    /** Called once both sides have agreed on a protocol version: the waiting frames go first. */
+    void handshakeDone(Channel established) {
         synchronized (sendLock) {
-            if (waiting == null || closed) {
-                return false;
-            }
-            if (first != null) {
-                established.writeAndFlush(first);
+            if (waiting == null) {
+                return;
             }
             // senders block on the lock meanwhile, so nothing overtakes the waiting frames
             for (Waiting next : waiting) {
                 write(established, next.frame, next.response);
             }
             waiting = null;
-            this.dialedByPeer = dialedByPeer;
             channel = established;
-            notNeeded = waiter;
-            waiter = null;
         }
-        if (notNeeded != null) {
-            notNeeded.dialSucceeded();
-        }
-        return true;
-    }
-
-    /**
-     * Makes a connection that the remote service dialed wait for the outcome of the dial of this
-     * connection.
-     *
-     * @return false if the dial is over
-     */
-    boolean park(Waiter peerConnection) {
-        synchronized (sendLock) {
-            if (waiting == null || closed) {
-                return false;
-            }
-            waiter = peerConnection;
-            return true;
-        }
-    }
-
-    void unpark(Waiter peerConnection) {
-        synchronized (sendLock) {
-            if (waiter == peerConnection) {
-                waiter = null;
-            }
-        }
-    }
-
-    /**
-     * Called when the dial of this connection has failed. A connection of the remote service that
-     * waits for this dial takes over; without one the connection is closed.
-     *
-     * @return true if the connection was closed by this call
-     */
-    boolean dialFailed(@Nullable Throwable cause) {
-        final Waiter takingOver;
-        synchronized (sendLock) {
-            if (waiting == null || closed) {
-                // closed before, or the connection of the remote service is used instead
-                return false;
-            }
-            takingOver = waiter;
-            waiter = null;
-            if (takingOver == null) {
-                // from here on nothing can wait for this dial any more
-                closeCause = cause;
-                closed = true;
-            }
-        }
-        if (takingOver != null) {
-            takingOver.takeOver(this, cause);
-            return false;
-        }
-        close(cause);
-        return true;
-    }
-
-    /** A connection dialed by the remote service that was told to wait for the dial of this one. */
-    interface Waiter {
-
-        /** The dial succeeded; the waiting connection is not needed for the calls of this side. */
-        void dialSucceeded();
-
-        /** The dial failed; the waiting connection carries the calls of this side if it can. */
-        void takeOver(Connection failedDial, @Nullable Throwable cause);
     }
 
     private static final class Waiting {

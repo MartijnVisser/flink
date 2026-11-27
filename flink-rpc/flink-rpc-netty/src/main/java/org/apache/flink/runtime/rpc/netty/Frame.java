@@ -39,25 +39,10 @@ final class Frame {
 
     /**
      * First frame in each direction of a connection, sent by the dialing side and answered by the
-     * accepting side. The name identifies the sending RPC service, the payload starts with the
-     * range of {@link ProtocolVersions} it speaks. This frame is the same in every protocol
-     * version.
-     *
-     * <p>The dialing side appends the address under which it accepts connections if it offers to
-     * share this connection. The accepting side appends {@link #HELLO_GO} or {@link #HELLO_WAIT}.
+     * accepting side. The name identifies the sending RPC service, the payload is the range of
+     * {@link ProtocolVersions} it speaks. This frame is the same in every protocol version.
      */
     static final byte HELLO = 7;
-
-    /** The dialing side may send its calls. */
-    static final byte HELLO_GO = 0;
-
-    /**
-     * The accepting side is dialing the other side itself at this moment and its address is the
-     * smaller one, so its connection is to be the shared one. The dialing side waits: for that
-     * connection, or for a second {@link #HELLO} on this one once that dial is settled or has taken
-     * too long.
-     */
-    static final byte HELLO_WAIT = 1;
 
     /** The only payload encoding so far: Java serialization. */
     static final byte JAVA_SERIALIZATION = 1;
