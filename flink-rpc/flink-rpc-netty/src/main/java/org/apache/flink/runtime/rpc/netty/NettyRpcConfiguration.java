@@ -18,6 +18,8 @@
 
 package org.apache.flink.runtime.rpc.netty;
 
+import org.apache.flink.configuration.ConfigOption;
+import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.RpcOptions;
@@ -28,6 +30,15 @@ import java.time.Duration;
 /** Settings of a {@link NettyRpcService}, read from the transport-neutral subset of RpcOptions. */
 final class NettyRpcConfiguration {
 
+    /**
+     * Experiment, not documented: whether two RPC services share one connection, as Pekko does,
+     * instead of each dialing the other for its own calls. Both sides must have it enabled.
+     */
+    static final ConfigOption<Boolean> SHARED_CONNECTIONS =
+            ConfigOptions.key("internal.rpc.netty.shared-connections")
+                    .booleanType()
+                    .defaultValue(true);
+
     final Configuration configuration;
     final Duration askTimeout;
     final Duration connectTimeout;
@@ -35,6 +46,7 @@ final class NettyRpcConfiguration {
     final boolean captureAskCallStack;
     final boolean forceInvocationSerialization;
     final boolean sslEnabled;
+    final boolean sharedConnections;
 
     /** Bytes of requests a sender may have queued per connection before calls are rejected. */
     final long outboundLimit;
@@ -53,6 +65,7 @@ final class NettyRpcConfiguration {
         this.sslEnabled =
                 configuration.get(RpcOptions.SSL_ENABLED)
                         && SecurityOptions.isInternalSSLEnabled(configuration);
+        this.sharedConnections = configuration.get(SHARED_CONNECTIONS);
         this.outboundLimit = Math.max(64L << 20, 4 * maximumFramesize);
         this.inboundHighWaterMark = Math.max(16L << 20, 2 * maximumFramesize);
     }
