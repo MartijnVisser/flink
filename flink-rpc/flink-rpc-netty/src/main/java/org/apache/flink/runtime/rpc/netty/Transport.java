@@ -116,6 +116,14 @@ final class Transport {
     @Nullable private final SslContext serverSslContext;
     private final int port;
 
+    /**
+     * How long a connection that this side dialed may stay without the answer to its {@link
+     * Frame#HELLO}. The time starts when the TCP connection is up, so it also has to cover an SSL
+     * handshake, whose own timeout is 10 seconds by default. 20 seconds is the default of the
+     * timeout for the TCP connection as well.
+     */
+    private volatile long handshakeTimeoutMillis = 20_000L;
+
     Transport(
             NettyRpcService service,
             NettyRpcConfiguration configuration,
@@ -181,6 +189,11 @@ final class Transport {
     /** Sum over all connections; exposed for leak checks. */
     int getPendingRequests() {
         return connections.values().stream().mapToInt(Connection::getPendingRequests).sum();
+    }
+
+    @VisibleForTesting
+    void setHandshakeTimeoutMillis(long handshakeTimeoutMillis) {
+        this.handshakeTimeoutMillis = handshakeTimeoutMillis;
     }
 
     private void initPipeline(
@@ -445,6 +458,31 @@ final class Transport {
                                             (ignored, failure) -> service.runDetached(runnable)),
                             this::handleRequest,
                             frame -> {});
+        }
+
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            if (connection != null) {
+                // this side dialed: a listener that accepts the connection and then says nothing
+                // must not keep the calls waiting for good
+                final long timeoutMillis = handshakeTimeoutMillis;
+                ctx.executor()
+                        .schedule(
+                                () -> {
+                                    if (version == 0 && ctx.channel().isActive()) {
+                                        exceptionCaught(
+                                                ctx,
+                                                new HandshakeException(
+                                                        String.format(
+                                                                "The RPC service at %s did not answer the handshake within %d ms.",
+                                                                ctx.channel().remoteAddress(),
+                                                                timeoutMillis)));
+                                    }
+                                },
+                                timeoutMillis,
+                                TimeUnit.MILLISECONDS);
+            }
+            super.channelActive(ctx);
         }
 
         @Override
