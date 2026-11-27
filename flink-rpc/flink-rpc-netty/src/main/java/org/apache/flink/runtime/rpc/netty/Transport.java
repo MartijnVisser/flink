@@ -18,12 +18,14 @@
 
 package org.apache.flink.runtime.rpc.netty;
 
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.runtime.rpc.exceptions.HandshakeException;
 import org.apache.flink.runtime.rpc.exceptions.RecipientUnreachableException;
 import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
 import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.SerializedThrowable;
+import org.apache.flink.util.function.FunctionWithException;
 
 import org.apache.flink.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.flink.shaded.netty4.io.netty.bootstrap.ServerBootstrap;
@@ -52,6 +54,9 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -88,6 +93,9 @@ final class Transport {
 
     /** Set when this side closes its connections, which is then not worth a report. */
     private volatile boolean closing;
+
+    private volatile FunctionWithException<String, InetAddress, UnknownHostException> hostResolver =
+            InetAddress::getByName;
 
     private final Bootstrap bootstrap;
     @Nullable private final SslContext clientSslContext;
@@ -145,7 +153,7 @@ final class Transport {
                             .syncUninterruptibly()
                             .channel();
             channels.add(serverChannel);
-            this.port = ((java.net.InetSocketAddress) serverChannel.localAddress()).getPort();
+            this.port = ((InetSocketAddress) serverChannel.localAddress()).getPort();
         } catch (Throwable t) {
             eventLoopGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS);
             throw t;
@@ -193,49 +201,71 @@ final class Transport {
 
     /** Returns the connection to the given service, dialing if there is none. */
     Connection connection(NettyRpcUrl url) {
-        return connections.compute(
-                url.hostPort,
-                (hostPort, existing) -> {
-                    if (existing != null && !existing.isClosed()) {
-                        return existing;
-                    }
-                    final Connection connection = new Connection(service, hostPort);
-                    bootstrap
-                            .clone()
-                            .handler(
-                                    new ChannelInitializer<Channel>() {
-                                        @Override
-                                        protected void initChannel(Channel channel) {
-                                            channels.add(channel);
-                                            initPipeline(channel, connection, url.host, url.port);
+        final Connection existing = connections.get(url.hostPort);
+        if (existing != null && !existing.isClosed()) {
+            return existing;
+        }
+        final Connection fresh = new Connection(service, url.hostPort);
+        final Connection current =
+                connections.compute(
+                        url.hostPort,
+                        (hostPort, known) -> known != null && !known.isClosed() ? known : fresh);
+        if (current == fresh) {
+            // the lookup of a host name can block, and an I/O thread serves many connections
+            service.runDetached(() -> dial(fresh, url));
+        }
+        return current;
+    }
+
+    private void dial(Connection connection, NettyRpcUrl url) {
+        try {
+            final InetSocketAddress address =
+                    new InetSocketAddress(hostResolver.apply(url.host), url.port);
+            bootstrap
+                    .clone()
+                    .handler(
+                            new ChannelInitializer<Channel>() {
+                                @Override
+                                protected void initChannel(Channel channel) {
+                                    channels.add(channel);
+                                    initPipeline(channel, connection, url.host, url.port);
+                                }
+                            })
+                    .connect(address)
+                    .addListener(
+                            (ChannelFutureListener)
+                                    connected -> {
+                                        if (connected.isSuccess()) {
+                                            // calls wait in the connection for the answer
+                                            connected
+                                                    .channel()
+                                                    .writeAndFlush(hello())
+                                                    .addListener(
+                                                            ChannelFutureListener
+                                                                    .FIRE_EXCEPTION_ON_FAILURE);
+                                        } else {
+                                            connectFailed(connection, connected.cause());
                                         }
-                                    })
-                            .connect(url.host, url.port)
-                            .addListener(
-                                    (ChannelFutureListener)
-                                            connected -> {
-                                                if (connected.isSuccess()) {
-                                                    // calls wait in the connection for the answer
-                                                    connected
-                                                            .channel()
-                                                            .writeAndFlush(hello())
-                                                            .addListener(
-                                                                    ChannelFutureListener
-                                                                            .FIRE_EXCEPTION_ON_FAILURE);
-                                                } else {
-                                                    if (!closing) {
-                                                        lossLog.report(
-                                                                hostPort,
-                                                                "Could not connect to the RPC service at",
-                                                                hostPort,
-                                                                connected.cause());
-                                                    }
-                                                    connections.remove(hostPort, connection);
-                                                    connection.close(connected.cause());
-                                                }
-                                            });
-                    return connection;
-                });
+                                    });
+        } catch (Throwable t) {
+            // also an unknown host; nothing may escape to the dispatcher, which would end the JVM
+            connectFailed(connection, t);
+        }
+    }
+
+    private void connectFailed(Connection connection, Throwable cause) {
+        final String hostPort = connection.getRemoteHostPort();
+        if (!closing) {
+            lossLog.report(hostPort, "Could not connect to the RPC service at", hostPort, cause);
+        }
+        connections.remove(hostPort, connection);
+        connection.close(cause);
+    }
+
+    @VisibleForTesting
+    void setHostResolver(
+            FunctionWithException<String, InetAddress, UnknownHostException> resolver) {
+        this.hostResolver = resolver;
     }
 
     private Frame hello() {

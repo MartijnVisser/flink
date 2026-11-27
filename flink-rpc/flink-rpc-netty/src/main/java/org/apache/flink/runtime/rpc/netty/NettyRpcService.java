@@ -150,6 +150,11 @@ public class NettyRpcService implements RpcService {
         return configuration;
     }
 
+    @Nullable
+    Transport getTransport() {
+        return transport;
+    }
+
     ClassLoader getFlinkClassLoader() {
         return flinkClassLoader;
     }
