@@ -216,7 +216,7 @@ public class NettyRpcSystem implements RpcSystem {
                                                     runnable,
                                                     threadNamePrefix
                                                             + threadNumber.incrementAndGet());
-                                    thread.setDaemon(true);
+                                    thread.setDaemon(false);
                                     thread.setPriority(priority);
                                     thread.setUncaughtExceptionHandler(
                                             FatalExitExceptionHandler.INSTANCE);
@@ -250,7 +250,7 @@ public class NettyRpcSystem implements RpcSystem {
                         final ForkJoinWorkerThread thread =
                                 ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
                         thread.setName(threadNamePrefix + threadNumber.incrementAndGet());
-                        thread.setDaemon(true);
+                        thread.setDaemon(false);
                         return thread;
                     },
                     FatalExitExceptionHandler.INSTANCE,

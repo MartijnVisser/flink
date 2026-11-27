@@ -35,10 +35,24 @@ final class NettyRpcTestUtils {
     }
 
     static NettyRpcService startRemoteService(Configuration configuration) throws Exception {
+        return startRemoteService(configuration, "flink");
+    }
+
+    static NettyRpcService startRemoteService(Configuration configuration, String componentName)
+            throws Exception {
         return (NettyRpcService)
                 new NettyRpcSystem()
                         .remoteServiceBuilder(configuration, "localhost", "0")
                         .withBindAddress("localhost")
+                        .withComponentName(componentName)
+                        .createAndStart();
+    }
+
+    static NettyRpcService startLocalService(String componentName) throws Exception {
+        return (NettyRpcService)
+                new NettyRpcSystem()
+                        .localServiceBuilder(new Configuration())
+                        .withComponentName(componentName)
                         .createAndStart();
     }
 

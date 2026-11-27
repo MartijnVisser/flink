@@ -24,7 +24,6 @@ import org.apache.flink.runtime.rpc.exceptions.RpcConnectionException;
 import org.apache.flink.runtime.rpc.exceptions.RpcException;
 import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.SerializedThrowable;
-import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 
 import org.apache.flink.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.flink.shaded.netty4.io.netty.bootstrap.ServerBootstrap;
@@ -115,7 +114,7 @@ final class Transport {
                         : null;
         this.eventLoopGroup =
                 new NioEventLoopGroup(
-                        IO_THREADS, new ExecutorThreadFactory(componentName + "-rpc-io"));
+                        IO_THREADS, NettyRpcService.threadFactory(componentName + "-rpc-io"));
         this.bootstrap =
                 new Bootstrap()
                         .group(eventLoopGroup)

@@ -53,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -101,9 +102,10 @@ public class NettyRpcService implements RpcService {
         this.configuration = configuration;
         this.dispatcher = dispatcher;
         this.timer =
-                new ScheduledThreadPoolExecutor(
-                        1, new ExecutorThreadFactory(componentName + "-rpc-timer"));
+                new ScheduledThreadPoolExecutor(1, threadFactory(componentName + "-rpc-timer"));
         this.timer.setRemoveOnCancelPolicy(true);
+        // one thread that lives exactly as long as the service, also for one without a network
+        this.timer.prestartCoreThread();
         this.scheduledExecutor = new DispatchingScheduledExecutor(timer, dispatcher);
         if (externalAddress == null) {
             this.transport = null;
@@ -128,6 +130,20 @@ public class NettyRpcService implements RpcService {
                 "Started RPC service {}at {}.",
                 transport == null ? "(local only) " : "",
                 addressOf(""));
+    }
+
+    /**
+     * The threads of an RPC service are not daemon threads: as with Pekko ({@code daemonic = off}),
+     * a JVM stays alive until its RPC services have been closed. {@link #closeAsync()} ends them
+     * all.
+     */
+    static ThreadFactory threadFactory(String poolName) {
+        final ThreadFactory daemonThreads = new ExecutorThreadFactory(poolName);
+        return runnable -> {
+            final Thread thread = daemonThreads.newThread(runnable);
+            thread.setDaemon(false);
+            return thread;
+        };
     }
 
     NettyRpcConfiguration getConfiguration() {
@@ -470,7 +486,8 @@ public class NettyRpcService implements RpcService {
                                                                     addressOf(""));
                                                         },
                                                         "flink-rpc-shutdown");
-                                        completer.setDaemon(true);
+                                        // the JVM must not exit before the callbacks have run
+                                        completer.setDaemon(false);
                                         completer.start();
                                     });
                             return null;
