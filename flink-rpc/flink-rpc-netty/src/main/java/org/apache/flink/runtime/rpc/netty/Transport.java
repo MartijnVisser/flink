@@ -84,11 +84,11 @@ final class Transport {
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
 
     /**
-     * Per connecting service, the point at which the requests of its latest connection have all
-     * been handled. A new connection of that service waits for it, so that a reconnect cannot
-     * overtake requests that arrived on the old connection.
+     * Per connecting service, its latest connection. A new connection of that service closes it and
+     * waits until its requests have all been handled, so that a reconnect cannot overtake requests
+     * that arrived on the old connection.
      */
-    private final Map<String, CompletableFuture<Void>> peers = new ConcurrentHashMap<>();
+    private final Map<String, ChannelHandler> peers = new ConcurrentHashMap<>();
 
     private final ConnectionLossLog lossLog = new ConnectionLossLog(System::nanoTime);
 
@@ -464,9 +464,14 @@ final class Transport {
                 return;
             }
             peerId = frame.name;
-            final CompletableFuture<Void> previous = peers.put(frame.name, drained);
+            final ChannelHandler previous = peers.put(frame.name, this);
             if (previous != null) {
-                previousConnectionDrained = previous;
+                previousConnectionDrained = previous.drained;
+                // A service dials again only after it has given its earlier connection up, and
+                // this side may never see that one close: a reset can reach one end only. Calls
+                // not yet read from it are dropped with it, so none runs after a call of this
+                // connection.
+                previous.channel.close();
             }
             channel.writeAndFlush(hello());
         }
@@ -564,7 +569,7 @@ final class Transport {
             if (frame.type == Frame.DRAINED) {
                 drained.complete(null);
                 if (peerId != null) {
-                    peers.remove(peerId, drained);
+                    peers.remove(peerId, this);
                 }
                 requests.close();
                 return;
