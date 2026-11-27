@@ -268,7 +268,7 @@ final class Transport {
                                         }
                                     });
         } catch (Throwable t) {
-            // also an unknown host; nothing may escape to the dispatcher, which would end the JVM
+            // also an unknown host; nothing may escape: from a lookup thread it would end the JVM
             connectFailed(connection, t);
         }
     }
