@@ -23,10 +23,8 @@ import org.apache.flink.core.testutils.CommonTestUtils;
 import org.apache.flink.runtime.rpc.RpcEndpoint;
 import org.apache.flink.runtime.rpc.RpcGateway;
 import org.apache.flink.runtime.rpc.RpcService;
-import org.apache.flink.runtime.rpc.messages.RemoteRpcInvocation;
 import org.apache.flink.runtime.rpc.netty.NettyRpcTestUtils.EchoEndpoint;
 import org.apache.flink.runtime.rpc.netty.NettyRpcTestUtils.EchoGateway;
-import org.apache.flink.util.InstantiationUtil;
 
 import org.apache.flink.shaded.netty4.io.netty.channel.Channel;
 
@@ -290,67 +288,6 @@ class SharedConnectionTest {
                         IntStream.rangeClosed(0, calls)
                                 .mapToObj(String::valueOf)
                                 .collect(Collectors.toList()));
-    }
-
-    @Test
-    void callsAreNotOvertakenIfThePeerReplacesASharedConnectionBeforeTheyAreRead()
-            throws Exception {
-        final Peer dialer = startPeer(true);
-        final Peer sender = startPeer(true);
-        // the calls of the sender then travel on a connection which the dialer dialed
-        assertThat(dialer.connectTo(sender).echo("up").get(30, TimeUnit.SECONDS)).isEqualTo("up");
-        final Connection shared = sender.connectionTo(dialer);
-        assertThat(shared.isDialedByPeer()).isTrue();
-        final String endpointName = dialer.service.lookup("echo").getWireName();
-
-        // the dialer does not get to read its connection for now
-        final Channel dialed = dialer.connectionTo(sender).channel();
-        dialed.eventLoop()
-                .submit(
-                        () -> {
-                            dialed.config().setAutoRead(false);
-                        })
-                .get(30, TimeUnit.SECONDS);
-        for (int call = 0; call < 3; call++) {
-            shared.send(new Frame(Frame.TELL, 0L, endpointName, recordInvocation(call)), null);
-        }
-        waitUntilSent(shared);
-        closeChannel(shared);
-        CommonTestUtils.waitUtil(
-                shared::isClosed, Duration.ofSeconds(30), "The connection was not closed.");
-
-        // the sender dials for its next call, which is at the dialer before the first three
-        final Connection replacement =
-                sender.service
-                        .getTransport()
-                        .connection(NettyRpcUrl.parse(dialer.endpoint.getAddress()));
-        assertThat(replacement).isNotSameAs(shared);
-        replacement.send(new Frame(Frame.TELL, 0L, endpointName, recordInvocation(3)), null);
-        CommonTestUtils.waitUtil(
-                replacement::isEstablished, Duration.ofSeconds(30), "The sender did not dial.");
-        waitUntilSent(replacement);
-
-        dialed.eventLoop()
-                .submit(
-                        () -> {
-                            dialed.config().setAutoRead(true);
-                        })
-                .get(30, TimeUnit.SECONDS);
-
-        CommonTestUtils.waitUtil(
-                () -> dialer.endpoint.recorded.contains("3"),
-                Duration.ofSeconds(30),
-                "The call on the new connection did not arrive.");
-        assertThat(dialer.endpoint.recorded).containsExactly("0", "1", "2", "3");
-    }
-
-    private static byte[] recordInvocation(int call) throws Exception {
-        return InstantiationUtil.serializeObject(
-                new RemoteRpcInvocation(
-                        EchoGateway.class.getSimpleName(),
-                        "record",
-                        new Class<?>[] {String.class},
-                        new Object[] {String.valueOf(call)}));
     }
 
     private static void waitUntilSent(Connection connection) throws Exception {

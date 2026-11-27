@@ -499,8 +499,7 @@ final class Transport {
                 handleHello(frame);
             } else if (frame.isRequest()) {
                 if (peerId == null) {
-                    // the peer uses a channel that this side dialed without having said so in
-                    // its answer: it took the channel over later, see takeOver
+                    // the peer starts to use a channel that this side dialed
                     registerRequests();
                 }
                 if (inboundBytes.addAndGet(frame.payload.length)
@@ -538,12 +537,6 @@ final class Transport {
                 }
                 version = negotiated;
                 peerName = frame.name;
-                if (hasMore && frame.payload[ProtocolVersions.BYTES] == Frame.HELLO_SHARED) {
-                    // the requests of the peer come on this channel from now on. They get their
-                    // place behind its earlier channels here and not when the first of them is
-                    // read: by then the peer may have replaced this channel by another one
-                    registerRequests();
-                }
                 if (!dialing.handshakeDone(channel, null, false)) {
                     channel.close();
                 }
@@ -629,10 +622,7 @@ final class Transport {
             if (peerId == null) {
                 registerRequests();
             }
-            final Frame go =
-                    answered
-                            ? null
-                            : hello(toShare == null ? Frame.HELLO_GO : Frame.HELLO_SHARED);
+            final Frame go = answered ? null : hello(Frame.HELLO_GO);
             if (toShare != null) {
                 if (!toShare.handshakeDone(channel, go, true)) {
                     return false;

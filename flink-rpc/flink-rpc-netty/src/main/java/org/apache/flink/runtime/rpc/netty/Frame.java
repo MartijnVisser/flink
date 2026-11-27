@@ -44,12 +44,11 @@ final class Frame {
      * version.
      *
      * <p>The dialing side appends the address under which it accepts connections if it offers to
-     * share this connection. The accepting side appends {@link #HELLO_GO}, {@link #HELLO_SHARED} or
-     * {@link #HELLO_WAIT}.
+     * share this connection. The accepting side appends {@link #HELLO_GO} or {@link #HELLO_WAIT}.
      */
     static final byte HELLO = 7;
 
-    /** The dialing side may send its calls; the accepting side sends its own elsewhere. */
+    /** The dialing side may send its calls. */
     static final byte HELLO_GO = 0;
 
     /**
@@ -59,12 +58,6 @@ final class Frame {
      * too long.
      */
     static final byte HELLO_WAIT = 1;
-
-    /**
-     * The dialing side may send its calls, and the accepting side sends its own calls on this
-     * connection as well from now on.
-     */
-    static final byte HELLO_SHARED = 2;
 
     /** The only payload encoding so far: Java serialization. */
     static final byte JAVA_SERIALIZATION = 1;
