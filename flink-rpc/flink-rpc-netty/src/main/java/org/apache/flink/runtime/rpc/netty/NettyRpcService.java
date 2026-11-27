@@ -82,9 +82,8 @@ public class NettyRpcService implements RpcService {
     private final ScheduledThreadPoolExecutor timer;
 
     /**
-     * Looks up the host names of the services this one dials. A lookup can block, so it has
-     * threads of its own: an I/O thread serves many connections, and the dispatcher runs the
-     * endpoints.
+     * Looks up the host names of the services this one dials. A lookup can block, so it has threads
+     * of its own: an I/O thread serves many connections, and the dispatcher runs the endpoints.
      */
     private final ThreadPoolExecutor resolver;
 
