@@ -434,6 +434,12 @@ final class Transport {
         /** Whether the peer has been told that it may send its requests on this channel. */
         private boolean answered;
 
+        /**
+         * The connection of this side on a channel that this side dialed and the peer shared, at
+         * the time when the peer dialed this channel. Set while this side keeps that connection.
+         */
+        @Nullable private Connection sharedByPeerBefore;
+
         private final AtomicLong inboundBytes = new AtomicLong();
         private Mailbox<Frame> requests;
         private final CompletableFuture<Void> drained = new CompletableFuture<>();
@@ -504,6 +510,9 @@ final class Transport {
             if (version == 0) {
                 handleHello(frame);
             } else if (frame.isRequest()) {
+                if (sharedByPeerBefore != null) {
+                    replaceChannelGivenUpByPeer();
+                }
                 if (peerId == null) {
                     // the peer uses a channel that this side dialed without having said so in
                     // its answer: it took the channel over later, see takeOver
@@ -611,6 +620,12 @@ final class Transport {
                     }
                 } else if (known.isEstablished() || ownAddress.equals(peerAddress)) {
                     // this side dialed earlier and keeps its connection for its requests
+                    if (known.isEstablished()
+                            && !ownAddress.equals(peerAddress)
+                            && carriesRequestsOfPeer(known)) {
+                        // unless the peer goes on to use this channel
+                        sharedByPeerBefore = known;
+                    }
                     accept(null);
                     return;
                 } else if (ownAddress.compareTo(peerAddress) < 0) {
@@ -630,6 +645,38 @@ final class Transport {
                     return;
                 }
                 // the dial of this side was settled meanwhile: look again
+            }
+        }
+
+        private boolean carriesRequestsOfPeer(Connection dialedByThisSide) {
+            final Channel used = dialedByThisSide.channel();
+            final ChannelHandler handler =
+                    used == null ? null : used.pipeline().get(ChannelHandler.class);
+            return handler != null && handler.peerId != null;
+        }
+
+        /**
+         * Called for the first request on this channel if the peer shared a channel that this side
+         * dialed when it dialed this one. A service sends its requests on one connection, so the
+         * peer has given that channel up, and this side may never see it close: a reset can reach
+         * one end only. This side closes it, which lets the requests of this channel run, and sends
+         * its own requests on this channel from now on.
+         */
+        private void replaceChannelGivenUpByPeer() {
+            final Connection givenUp = sharedByPeerBefore;
+            sharedByPeerBefore = null;
+            final String peerAddress = givenUp.getRemoteHostPort();
+            final Connection shared = new Connection(service, peerAddress);
+            // not if this side has dialed again meanwhile: the peer answers that dial
+            final boolean replaced =
+                    connections.replace(peerAddress, givenUp, shared)
+                            || connections.putIfAbsent(peerAddress, shared) == null;
+            final Channel old = givenUp.channel();
+            if (old != null) {
+                old.close();
+            }
+            if (replaced) {
+                accept(shared);
             }
         }
 

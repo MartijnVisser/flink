@@ -28,6 +28,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -40,8 +42,8 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests a service whose peer dials again while the connection that peer dialed before is still
- * open. A peer does that after a break which only its own end of the connection saw.
+ * Tests a service whose peer dials while the connection on which that peer sent its calls before is
+ * still open. A peer does that after a break which only its own end of the connection saw.
  */
 class ReplacedConnectionTest {
 
@@ -115,10 +117,10 @@ class ReplacedConnectionTest {
         // nothing is dialed at this address: the service sends its calls on the peer's connection
         final String peerAddress = "localhost:1";
         try (RawPeer earlier = RawPeer.dial(service.getPort())) {
-            offerToShare(earlier, peerAddress);
+            assertThat(offerToShare(earlier, peerAddress)).isEqualTo(Frame.HELLO_SHARED);
 
             try (RawPeer replacement = RawPeer.dial(service.getPort())) {
-                offerToShare(replacement, peerAddress);
+                assertThat(offerToShare(replacement, peerAddress)).isEqualTo(Frame.HELLO_SHARED);
                 assertThat(earlier.receive()).isNull();
 
                 service.getTransport()
@@ -132,8 +134,51 @@ class ReplacedConnectionTest {
         }
     }
 
+    @Test
+    void peerThatLostAConnectionOfThisSideReplacesItWithItsOwn() throws Exception {
+        try (ServerSocket peer = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            final String peerAddress = "localhost:" + peer.getLocalPort();
+            final NettyRpcUrl peerUrl =
+                    NettyRpcUrl.parse(NettyRpcUrl.PREFIX + peerAddress + "/endpoint");
+            // a dial that fails must not leave the test waiting in accept
+            peer.setSoTimeout(30_000);
+            final Connection ownDial = service.getTransport().connection(peerUrl);
+            try (RawPeer dialedByService = RawPeer.accept(peer)) {
+                assertThat(dialedByService.receive().type).isEqualTo(Frame.HELLO);
+                dialedByService.send(Frame.HELLO, 0L, PEER, answer(Frame.HELLO_SHARED));
+                final String wireName = requestEndpoint(dialedByService);
+                dialedByService.send(Frame.TELL, 0L, wireName, invocation("record", "earlier"));
+                waitUntilRecorded("earlier");
+
+                // the peer dials as it does once it has lost the connection of the service; the
+                // service has not seen that and keeps its connection
+                try (RawPeer replacement = RawPeer.dial(service.getPort())) {
+                    assertThat(offerToShare(replacement, peerAddress)).isEqualTo(Frame.HELLO_GO);
+                    // a dial alone does not show that the peer has given the connection up
+                    assertThat(service.getTransport().connection(peerUrl)).isSameAs(ownDial);
+                    replacement.send(Frame.TELL, 0L, wireName, invocation("record", "replacement"));
+                    waitUntilRecorded("replacement");
+
+                    assertThat(endpoint.recorded).containsExactly("earlier", "replacement");
+                    assertThat(dialedByService.receive()).isNull();
+                    service.getTransport()
+                            .connection(peerUrl)
+                            .send(new Frame(Frame.TELL, 0L, "endpoint", new byte[0]), null);
+                    assertThat(replacement.receive().type).isEqualTo(Frame.TELL);
+                }
+            }
+        }
+    }
+
+    private static byte[] answer(byte afterVersions) {
+        final byte[] versions = RawPeer.versions(1, 1);
+        final byte[] payload = Arrays.copyOf(versions, versions.length + 1);
+        payload[versions.length] = afterVersions;
+        return payload;
+    }
+
     /** Says HELLO as a service that accepts connections at the given address and shares them. */
-    private static void offerToShare(RawPeer peer, String address) throws Exception {
+    private static byte offerToShare(RawPeer peer, String address) throws Exception {
         final byte[] versions = RawPeer.versions(1, 1);
         final byte[] addressBytes = address.getBytes(StandardCharsets.UTF_8);
         final byte[] payload = Arrays.copyOf(versions, versions.length + addressBytes.length);
@@ -141,7 +186,7 @@ class ReplacedConnectionTest {
         peer.send(Frame.HELLO, 0L, PEER, payload);
         final Frame answer = peer.receive();
         assertThat(answer.type).isEqualTo(Frame.HELLO);
-        assertThat(answer.payload[ProtocolVersions.BYTES]).isEqualTo(Frame.HELLO_SHARED);
+        return answer.payload[ProtocolVersions.BYTES];
     }
 
     private void waitUntilRecorded(String value) throws Exception {
@@ -155,6 +200,11 @@ class ReplacedConnectionTest {
     private static String connect(RawPeer peer) throws Exception {
         peer.send(Frame.HELLO, 0L, PEER, RawPeer.versions(1, 1));
         assertThat(peer.receive().type).isEqualTo(Frame.HELLO);
+        return requestEndpoint(peer);
+    }
+
+    /** Returns the name under which the endpoint takes calls. */
+    private static String requestEndpoint(RawPeer peer) throws Exception {
         peer.send(
                 Frame.CONNECT,
                 1L,

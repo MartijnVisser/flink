@@ -293,7 +293,7 @@ class SharedConnectionTest {
     }
 
     @Test
-    void callsAreNotOvertakenIfThePeerReplacesASharedConnectionBeforeTheyAreRead()
+    void unreadCallsAreDroppedIfThePeerReplacesASharedConnectionBeforeTheyAreRead()
             throws Exception {
         final Peer dialer = startPeer(true);
         final Peer sender = startPeer(true);
@@ -330,18 +330,17 @@ class SharedConnectionTest {
                 replacement::isEstablished, Duration.ofSeconds(30), "The sender did not dial.");
         waitUntilSent(replacement);
 
-        dialed.eventLoop()
-                .submit(
-                        () -> {
-                            dialed.config().setAutoRead(true);
-                        })
-                .get(30, TimeUnit.SECONDS);
-
+        // the sender has given the shared connection up, so the dialer closes it when the call on
+        // the new one arrives. What it had not read from it is dropped and cannot run afterwards
+        CommonTestUtils.waitUtil(
+                () -> !dialed.isOpen(),
+                Duration.ofSeconds(30),
+                "The dialer did not close the connection which the sender gave up.");
         CommonTestUtils.waitUtil(
                 () -> dialer.endpoint.recorded.contains("3"),
                 Duration.ofSeconds(30),
                 "The call on the new connection did not arrive.");
-        assertThat(dialer.endpoint.recorded).containsExactly("0", "1", "2", "3");
+        assertThat(dialer.endpoint.recorded).containsExactly("3");
     }
 
     private static byte[] recordInvocation(int call) throws Exception {
