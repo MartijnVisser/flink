@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -107,6 +108,40 @@ class ReplacedConnectionTest {
                         IntStream.range(0, fromEarlier)
                                 .mapToObj(String::valueOf)
                                 .collect(Collectors.toList()));
+    }
+
+    @Test
+    void callsOfThisSideMoveToTheNewConnectionOfAPeerThatSharesItsConnections() throws Exception {
+        // nothing is dialed at this address: the service sends its calls on the peer's connection
+        final String peerAddress = "localhost:1";
+        try (RawPeer earlier = RawPeer.dial(service.getPort())) {
+            offerToShare(earlier, peerAddress);
+
+            try (RawPeer replacement = RawPeer.dial(service.getPort())) {
+                offerToShare(replacement, peerAddress);
+                assertThat(earlier.receive()).isNull();
+
+                service.getTransport()
+                        .connection(
+                                NettyRpcUrl.parse(NettyRpcUrl.PREFIX + peerAddress + "/endpoint"))
+                        .send(new Frame(Frame.TELL, 0L, "endpoint", new byte[0]), null);
+                final Frame call = replacement.receive();
+                assertThat(call.type).isEqualTo(Frame.TELL);
+                assertThat(call.name).isEqualTo("endpoint");
+            }
+        }
+    }
+
+    /** Says HELLO as a service that accepts connections at the given address and shares them. */
+    private static void offerToShare(RawPeer peer, String address) throws Exception {
+        final byte[] versions = RawPeer.versions(1, 1);
+        final byte[] addressBytes = address.getBytes(StandardCharsets.UTF_8);
+        final byte[] payload = Arrays.copyOf(versions, versions.length + addressBytes.length);
+        System.arraycopy(addressBytes, 0, payload, versions.length, addressBytes.length);
+        peer.send(Frame.HELLO, 0L, PEER, payload);
+        final Frame answer = peer.receive();
+        assertThat(answer.type).isEqualTo(Frame.HELLO);
+        assertThat(answer.payload[ProtocolVersions.BYTES]).isEqualTo(Frame.HELLO_SHARED);
     }
 
     private void waitUntilRecorded(String value) throws Exception {

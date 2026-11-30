@@ -22,6 +22,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.rpc.RpcEndpoint;
 import org.apache.flink.runtime.rpc.RpcGateway;
 import org.apache.flink.runtime.rpc.RpcService;
+import org.apache.flink.runtime.rpc.RpcSystem;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +46,19 @@ final class NettyRpcTestUtils {
                         .remoteServiceBuilder(configuration, "localhost", "0")
                         .withBindAddress("localhost")
                         .withComponentName(componentName)
+                        .createAndStart();
+    }
+
+    /** A service whose endpoints and incoming calls all share a single thread. */
+    static NettyRpcService startRemoteServiceWithOneDispatcherThread(Configuration configuration)
+            throws Exception {
+        return (NettyRpcService)
+                new NettyRpcSystem()
+                        .remoteServiceBuilder(configuration, "localhost", "0")
+                        .withBindAddress("localhost")
+                        .withExecutorConfiguration(
+                                new RpcSystem.FixedThreadPoolExecutorConfiguration(
+                                        1, 1, Thread.NORM_PRIORITY))
                         .createAndStart();
     }
 

@@ -36,6 +36,9 @@ final class ProtocolVersions {
 
     static final ProtocolVersions SUPPORTED = new ProtocolVersions(1, 1);
 
+    /** Length of a range on the wire. */
+    static final int BYTES = 2 * Integer.BYTES;
+
     final int min;
     final int max;
 
@@ -46,11 +49,11 @@ final class ProtocolVersions {
     }
 
     byte[] toBytes() {
-        return ByteBuffer.allocate(2 * Integer.BYTES).putInt(min).putInt(max).array();
+        return ByteBuffer.allocate(BYTES).putInt(min).putInt(max).array();
     }
 
     static ProtocolVersions fromBytes(byte[] bytes) throws HandshakeException {
-        if (bytes.length < 2 * Integer.BYTES) {
+        if (bytes.length < BYTES) {
             throw new HandshakeException("The peer did not announce its RPC protocol versions.");
         }
         final ByteBuffer buffer = ByteBuffer.wrap(bytes);

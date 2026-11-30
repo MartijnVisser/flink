@@ -66,7 +66,8 @@ import static org.apache.flink.util.Preconditions.checkState;
 /**
  * {@link RpcService} on Flink's shaded Netty. Endpoints share one dispatcher pool; each is run
  * through a mailbox. Endpoints of the same service talk by reference, remote ones over one
- * connection per pair of services and direction.
+ * connection per pair of services, or over one per direction if the services do not share
+ * connections.
  */
 public class NettyRpcService implements RpcService {
 
@@ -197,6 +198,12 @@ public class NettyRpcService implements RpcService {
     @Nullable
     Transport getTransport() {
         return transport;
+    }
+
+    /** The address other services dial; null without a network, and until the port is known. */
+    @Nullable
+    String getHostPort() {
+        return hostPort;
     }
 
     ClassLoader getFlinkClassLoader() {
