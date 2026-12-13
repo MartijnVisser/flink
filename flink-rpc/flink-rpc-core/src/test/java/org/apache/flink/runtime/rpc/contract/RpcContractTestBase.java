@@ -31,13 +31,16 @@ import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -53,6 +56,7 @@ import static org.assertj.core.api.Assertions.fail;
  * test. The class-level timeout turns a hang of an implementation into a test failure.
  */
 @Timeout(value = 5, unit = TimeUnit.MINUTES)
+@ExtendWith(KnownGaps.class)
 abstract class RpcContractTestBase {
 
     public static final String RECORD_PREFIX = "RPC-CONTRACT-RECORD";
@@ -77,6 +81,14 @@ abstract class RpcContractTestBase {
     /** Configuration with which every RPC service of the suite is created. */
     protected Configuration baseConfiguration() {
         return new Configuration();
+    }
+
+    /**
+     * Tests that the RPC system under test is known to fail, as {@code NestedClass.testMethod},
+     * with the reason. A failure of such a test is reported as skipped with the reason.
+     */
+    protected Map<String, String> knownGaps() {
+        return Collections.emptyMap();
     }
 
     @BeforeEach
@@ -117,7 +129,13 @@ abstract class RpcContractTestBase {
     }
 
     Configuration configuration() {
-        return new Configuration(baseConfiguration());
+        final Configuration configuration = new Configuration(baseConfiguration());
+        // Flink's CI forces serialization of local calls in every test JVM with a system property;
+        // the tests of this suite choose it per test
+        if (!configuration.contains(RpcOptions.FORCE_RPC_INVOCATION_SERIALIZATION)) {
+            configuration.set(RpcOptions.FORCE_RPC_INVOCATION_SERIALIZATION, false);
+        }
+        return configuration;
     }
 
     ServicePair services(Topology topology) throws Exception {

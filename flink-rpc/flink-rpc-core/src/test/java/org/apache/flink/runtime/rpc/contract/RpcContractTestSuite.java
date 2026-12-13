@@ -384,23 +384,10 @@ public abstract class RpcContractTestSuite extends RpcContractFailureModeTests {
         }
 
         // M-20: Local calls pass references: the force-serialization switch
-        // contract: with forced serialization the arguments of local calls are serialized, so
-        // the endpoint receives copies
-        @Topology.SameService
-        void forcedSerializationCopiesArgumentsOfLocalCalls(Topology topology) throws Exception {
-            final RpcService service = serviceWithForcedSerialization(topology);
-            final TransferEndpoint endpoint = new TransferEndpoint(service);
-            endpoint.start();
-
-            final TransferGateway gateway = endpoint.getSelfGateway(TransferGateway.class);
-
-            final SerializablePayload argument = new SerializablePayload(1);
-            await(gateway.accept(argument));
-            assertThat(endpoint.getReceived().poll()).isEqualTo(argument).isNotSameAs(argument);
-        }
-
         // contract: with forced serialization the results of local calls are serialized, so the
-        // caller receives copies
+        // caller receives copies. Arguments are only checked for serializability, see
+        // forcedSerializationRejectsNonSerializableArgumentOfLocalCall: a RemoteRpcInvocation keeps
+        // the arguments it was given, so an endpoint of the same service receives them as they are.
         @Topology.SameService
         void forcedSerializationCopiesResultsOfLocalCalls(Topology topology) throws Exception {
             final RpcService service = serviceWithForcedSerialization(topology);

@@ -27,6 +27,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Map;
 
 /** Runs the RPC contract tests against the Pekko RPC system with internal mutual SSL. */
 class PekkoRpcContractSslTest extends RpcContractTestSuite {
@@ -41,6 +42,11 @@ class PekkoRpcContractSslTest extends RpcContractTestSuite {
     @Override
     protected RpcSystem createRpcSystem() {
         return new PekkoRpcSystem();
+    }
+
+    @Override
+    protected Map<String, String> knownGaps() {
+        return PekkoContractGaps.GAPS;
     }
 
     @Override

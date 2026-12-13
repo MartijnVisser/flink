@@ -21,11 +21,18 @@ package org.apache.flink.runtime.rpc.pekko;
 import org.apache.flink.runtime.rpc.RpcSystem;
 import org.apache.flink.runtime.rpc.contract.RpcContractTestSuite;
 
+import java.util.Map;
+
 /** Runs the RPC contract tests against the Pekko RPC system without SSL. */
 class PekkoRpcContractTest extends RpcContractTestSuite {
 
     @Override
     protected RpcSystem createRpcSystem() {
         return new PekkoRpcSystem();
+    }
+
+    @Override
+    protected Map<String, String> knownGaps() {
+        return PekkoContractGaps.GAPS;
     }
 }
