@@ -31,7 +31,9 @@ public class NettyRpcSystemLoader implements RpcSystemLoader {
 
     @Override
     public int getLoadPriority() {
-        return 10;
+        // CI only: ahead of Pekko (0), so that every test which loads the RPC system without
+        // naming one runs on the thin RPC
+        return -1;
     }
 
     @Override
