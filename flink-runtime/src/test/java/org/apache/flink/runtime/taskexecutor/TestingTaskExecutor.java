@@ -32,10 +32,18 @@ import org.apache.flink.runtime.security.token.DelegationTokenReceiverRepository
 import javax.annotation.Nullable;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** {@link TaskExecutor} extension for testing purposes. */
 class TestingTaskExecutor extends TaskExecutor {
     private final CompletableFuture<Void> startFuture = new CompletableFuture<>();
+
+    /**
+     * When set, the delayed runnables of this endpoint wait in this executor instead of the RPC
+     * service's timer, so that a test can fire them. They still run in the main thread.
+     */
+    @Nullable private ScheduledExecutorService scheduleRunAsyncExecutor;
 
     public TestingTaskExecutor(
             RpcService rpcService,
@@ -75,6 +83,21 @@ class TestingTaskExecutor extends TaskExecutor {
         }
 
         startFuture.complete(null);
+    }
+
+    void setScheduleRunAsyncExecutor(ScheduledExecutorService executor) {
+        this.scheduleRunAsyncExecutor = executor;
+    }
+
+    @Override
+    protected void scheduleRunAsync(Runnable runnable, long delay, TimeUnit unit) {
+        if (scheduleRunAsyncExecutor == null) {
+            super.scheduleRunAsync(runnable, delay, unit);
+        } else {
+            // ManuallyTriggeredScheduledExecutorService reads every delay as milliseconds
+            scheduleRunAsyncExecutor.schedule(
+                    () -> runAsync(runnable), unit.toMillis(delay), TimeUnit.MILLISECONDS);
+        }
     }
 
     void waitUntilStarted() {
