@@ -36,7 +36,6 @@ import org.apache.flink.testutils.junit.SharedObjectsExtension;
 import org.apache.flink.testutils.junit.SharedReference;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.ExceptionUtils;
-import org.apache.flink.util.SerializedThrowable;
 import org.apache.flink.util.TestLogger;
 
 import org.junit.jupiter.api.Test;
@@ -53,6 +52,7 @@ import static org.apache.flink.configuration.CheckpointingOptions.CHECKPOINT_STO
 import static org.apache.flink.configuration.CheckpointingOptions.FS_SMALL_FILE_THRESHOLD;
 import static org.apache.flink.configuration.RpcOptions.ASK_TIMEOUT_DURATION;
 import static org.apache.flink.configuration.RpcOptions.FRAMESIZE;
+import static org.apache.flink.core.testutils.FlinkAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** CheckpointAcknowledgeFailureITCase. */
@@ -68,10 +68,10 @@ public class CheckpointAcknowledgeFailureITCase extends TestLogger {
     // let all the state go via checkpoint ACK RPC to exceed frame size limit
     private static final MemorySize IN_MEM_STATE_THRESHOLD = new MemorySize(STATE_SIZE * 2);
 
-    // The oversized checkpoint ACK exceeds the pekko frame size, so it can never be delivered and
-    // always surfaces as an AskTimeoutException; this ask timeout only controls how quickly that
-    // surfaces, not whether the ACK fails. Because it is the cluster-wide RPC timeout it also
-    // covers task deployment, so keep it large enough that deployment does not time out on slow CI.
+    // The oversized checkpoint ACK exceeds the frame size, so it can never be delivered. With Pekko
+    // it always surfaces as an ask timeout; this timeout only controls how quickly that surfaces,
+    // not whether the ACK fails. Because it is the cluster-wide RPC timeout it also covers task
+    // deployment, so keep it large enough that deployment does not time out on slow CI.
     private static final Duration ASK_TIMEOUT = Duration.ofSeconds(1);
     // do NOT let flink time out the checkpoint
     private static final Duration CHECKPOINT_TIMEOUT = ASK_TIMEOUT.multipliedBy(1000);
@@ -101,9 +101,10 @@ public class CheckpointAcknowledgeFailureITCase extends TestLogger {
 
     /**
      * Test that if a task is unable to acknowledge a checkpoint then the checkpoint fails
-     * (immediately) with org.apache.pekko.pattern.AskTimeoutException caused. This requires the use
-     * of pekko ask, and not pekko tell under the hood for the acknowledgment. Typical failure
-     * reason is exceeding pekko framesize.
+     * (immediately) because of the failed acknowledgment. This requires the use of ask, and not
+     * tell, under the hood for the acknowledgment. Typical failure reason is exceeding the RPC
+     * frame size: Pekko drops the message, so that the ask times out, and the Netty RPC system
+     * rejects it.
      */
     @Test
     @Timeout(value = 5, unit = TimeUnit.MINUTES)
@@ -136,7 +137,7 @@ public class CheckpointAcknowledgeFailureITCase extends TestLogger {
 
         assertThatThrownBy(() -> cluster.triggerCheckpoint(jobID).get())
                 .hasCauseInstanceOf(CheckpointException.class)
-                .matches(CheckpointAcknowledgeFailureITCase::hasAskTimeoutException);
+                .satisfies(anyCauseMatches("CheckpointCoordinatorGateway.acknowledgeCheckpoint"));
     }
 
     private static JobClient executeJobAsync(
@@ -173,28 +174,5 @@ public class CheckpointAcknowledgeFailureITCase extends TestLogger {
         byte[] state = new byte[STATE_SIZE];
         new Random(0).nextBytes(state);
         return state;
-    }
-
-    /**
-     * We can't use the exception class to check for the AskTimeoutException because it's been
-     * loaded by a ClassLoader we don't have access to.
-     *
-     * @param t the exception to check
-     * @return true if the exception is an AskTimeoutException
-     */
-    private static boolean hasAskTimeoutException(Throwable t) {
-        final String clazz = "org.apache.pekko.pattern.AskTimeoutException";
-        return ExceptionUtils.findThrowable(
-                        t,
-                        cause -> {
-                            if (cause instanceof SerializedThrowable) {
-                                final SerializedThrowable serializedThrowable =
-                                        (SerializedThrowable) cause;
-                                return clazz.equals(
-                                        serializedThrowable.getOriginalErrorClassName());
-                            }
-                            return clazz.equals(cause.getClass().getName());
-                        })
-                .isPresent();
     }
 }
