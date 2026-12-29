@@ -142,6 +142,10 @@ class MiniClusterJobEntryPointITCase {
     /** How long a restarted process has to stay up to count as having survived the restart. */
     private static final Duration STAYS_UP_WINDOW = Duration.ofSeconds(5);
 
+    /** Thread name prefixes of the RPC thread pool: Pekko's and that of the Netty RPC system. */
+    private static final List<String> RPC_THREAD_NAME_PREFIXES =
+            List.of("flink-pekko.actor.default-dispatcher-", "flink-rpc-dispatcher-");
+
     @RegisterExtension
     static final AllCallbackWrapper<ZooKeeperExtension> ZOOKEEPER =
             new AllCallbackWrapper<>(new ZooKeeperExtension());
@@ -891,9 +895,8 @@ class MiniClusterJobEntryPointITCase {
     private static long rpcThreads(JsonNode threadDump) {
         long count = 0;
         for (JsonNode thread : threadDump.get("threadInfos")) {
-            if (thread.get("threadName")
-                    .asText()
-                    .startsWith("flink-pekko.actor.default-dispatcher-")) {
+            final String threadName = thread.get("threadName").asText();
+            if (RPC_THREAD_NAME_PREFIXES.stream().anyMatch(threadName::startsWith)) {
                 count++;
             }
         }
