@@ -1,0 +1,1147 @@
+{
+  "entries": [
+    {
+      "target": "StreamExecAsyncCalc@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "StreamExecAsyncCalc@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "StreamExecAsyncCorrelate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "StreamExecAsyncCorrelate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "StreamExecCalc@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecCalc@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecChangelogFilter@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecChangelogFilter@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecChangelogNormalize@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT id, COUNT(rate) FROM upsert_no_wm GROUP BY id",
+      "reason": "ProcTimeDeduplicateKeepLastRowFunction stores uncopied input RowData in heap ValueState and mutates RowKind in place."
+    },
+    {
+      "target": "StreamExecChangelogNormalize@STREAM_SERIALIZING",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT op, id, rate FROM TO_CHANGELOG(input => TABLE upsert_no_wm)",
+      "reason": "ProcTimeDeduplicateKeepLastRowFunction mutates incoming RowData RowKind in place before forwarding downstream."
+    },
+    {
+      "target": "StreamExecCorrelate@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT a.id, a.v, b.cnt FROM (SELECT id, v FROM orders WHERE id = 1) AS a, LATERAL TABLE(FinishCountUdtf(a.id)) AS b(cnt)",
+      "reason": "Generated correlate runner retains the last input row reference across records and reads it during TableFunction.finish()."
+    },
+    {
+      "target": "StreamExecCorrelate@STREAM_SERIALIZING",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT a.id, a.v, b.cnt FROM (SELECT id, v FROM orders WHERE id = 1) AS a, LATERAL TABLE(FinishCountUdtf(a.id)) AS b(cnt)",
+      "reason": "Generated correlate runner retains the last input row reference across records and reads it during TableFunction.finish()."
+    },
+    {
+      "target": "StreamExecDataStreamScan@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecDataStreamScan@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecDeduplicate@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "witness": "SELECT id, v FROM (SELECT id, v, ROW_NUMBER() OVER (PARTITION BY id ORDER BY pt DESC) AS rn FROM dedup_src) WHERE rn = 1",
+      "reason": "DeduplicateFunctionHelper.processLastRowOnProcTime stores uncopied RowData in heap ValueState and mutates its RowKind to UPDATE_AFTER, causing redundant retractions on identical rows."
+    },
+    {
+      "target": "StreamExecDeduplicate@STREAM_SERIALIZING",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT id, v FROM (SELECT id, v, ROW_NUMBER() OVER (PARTITION BY id ORDER BY pt DESC) AS rn FROM dedup_src) WHERE rn = 1",
+      "reason": "DeduplicateFunctionHelper.processLastRowOnProcTime mutates incoming RowData RowKind in place before emitting downstream."
+    },
+    {
+      "target": "StreamExecDeltaJoin@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecDeltaJoin@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecDropUpdateBefore@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner only inserts this node when a retract source feeds an upsert sink without intermediate aggregation."
+    },
+    {
+      "target": "StreamExecDropUpdateBefore@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner only inserts this node when a retract source feeds an upsert sink without intermediate aggregation."
+    },
+    {
+      "target": "StreamExecExchange@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecExchange@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecExpand@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecExpand@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGlobalGroupAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGlobalGroupAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGlobalWindowAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGlobalWindowAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGroupAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGroupAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGroupTableAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "TableAggregateFunction is only reachable from Table API flatAggregate rather than SQL."
+    },
+    {
+      "target": "StreamExecGroupTableAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "TableAggregateFunction is only reachable from Table API flatAggregate rather than SQL."
+    },
+    {
+      "target": "StreamExecGroupWindowAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecGroupWindowAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecIncrementalGroupAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecIncrementalGroupAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecIntervalJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT o.id, o.v, r.tag FROM orders_wm AS o JOIN right_wm AS r ON o.id = r.id AND o.rt BETWEEN r.rt - INTERVAL '2' SECOND AND r.rt + INTERVAL '2' SECOND",
+      "reason": "TimeIntervalJoin buffers uncopied input RowData references inside heap MapState caches across watermark intervals."
+    },
+    {
+      "target": "StreamExecIntervalJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT o.id, o.v, r.tag FROM orders AS o JOIN right_tbl AS r ON o.id = r.id",
+      "reason": "StreamingJoinOperator stores uncopied input RowData keys directly in heap MapState without defensive copying."
+    },
+    {
+      "target": "StreamExecJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLateralSnapshotJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT o.id, s.rate FROM orders_wm AS o JOIN LATERAL SNAPSHOT(input => TABLE upsert_rates, on_time => DESCRIPTOR(rt), load_completed_time => CAST(TIMESTAMP '2024-01-01 00:00:03' AS TIMESTAMP_LTZ(3))) AS s ON o.id = s.id",
+      "reason": "LateralSnapshotJoinOperator buffers uncopied probe and build RowData references in heap MapState before the snapshot flip."
+    },
+    {
+      "target": "StreamExecLateralSnapshotJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLegacySink@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecLegacySink@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecLegacyTableSourceScan@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecLegacyTableSourceScan@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "StreamExecLimit@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLimit@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLocalGroupAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLocalGroupAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLocalWindowAggregate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLocalWindowAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecLookupJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-41763",
+      "witness": "SELECT g.id, g.max_v, d.dname FROM (SELECT id, MAX(v) AS max_v, PROCTIME() AS pt FROM orders GROUP BY id) AS g JOIN dim_cached FOR SYSTEM_TIME AS OF g.pt AS d ON g.id = d.id",
+      "reason": "KeyedLookupJoinWrapper stores uncopied lookup RowData in heap ValueState and mutates RowKind in place on updates and deletes."
+    },
+    {
+      "target": "StreamExecLookupJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecMLPredictTableFunction@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "StreamExecMLPredictTableFunction@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "StreamExecMatch@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT * FROM orders_wm MATCH_RECOGNIZE (PARTITION BY id ORDER BY rt MEASURES A.num AS start_num, B.num AS next_num ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B) DEFINE A AS A.num >= 1, B AS B.num > A.num)",
+      "reason": "StreamRecordTimestampInserter mutates incoming StreamRecord timestamps in place and CepOperator retains uncopied RowData in eventQueuesState."
+    },
+    {
+      "target": "StreamExecMatch@STREAM_SERIALIZING",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT * FROM orders_wm MATCH_RECOGNIZE (PARTITION BY id ORDER BY rt MEASURES A.num AS start_num, B.num AS next_num ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B) DEFINE A AS A.num >= 1, B AS B.num > A.num)",
+      "reason": "StreamRecordTimestampInserter mutates incoming StreamRecord timestamps in place before handing records to CepOperator."
+    },
+    {
+      "target": "StreamExecMiniBatchAssigner@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecMiniBatchAssigner@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecMultiJoin@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecMultiJoin@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecMultipleInput@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecMultipleInput@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Specialized index, delta, or multiple-input streaming rule not triggered by single-catalog SQL queries."
+    },
+    {
+      "target": "StreamExecOverAggregate@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT id, FIRST_VALUE(v) OVER w, LAST_VALUE(v) OVER w, COUNT(num) OVER w FROM orders_wm WINDOW w AS (PARTITION BY id ORDER BY rt ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+      "reason": "RowTimeRowsBoundedPrecedingFunction appends uncopied input RowData references into heap MapState row lists."
+    },
+    {
+      "target": "StreamExecOverAggregate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecProcessTableFunction@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecProcessTableFunction@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecPythonAsyncCalc@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonAsyncCalc@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonCalc@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonCalc@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonCorrelate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonCorrelate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupTableAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupTableAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupWindowAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonGroupWindowAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonOverAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecPythonOverAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "StreamExecRank@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecRank@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecSink@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT g.id, g.max_v, d.dname FROM (SELECT id, MAX(v) AS max_v, PROCTIME() AS pt FROM orders GROUP BY id) AS g JOIN dim_cached FOR SYSTEM_TIME AS OF g.pt AS d ON g.id = d.id",
+      "reason": "SinkUpsertMaterializerV2 stores uncopied input RowData keys in heap rowToSqnState and mutates incoming RowKind in place."
+    },
+    {
+      "target": "StreamExecSink@STREAM_SERIALIZING",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT g.id, g.max_v, d.dname FROM (SELECT id, MAX(v) AS max_v, PROCTIME() AS pt FROM orders GROUP BY id) AS g JOIN dim_cached FOR SYSTEM_TIME AS OF g.pt AS d ON g.id = d.id",
+      "reason": "SinkUpsertMaterializerV2 mutates incoming RowData RowKind in place during upsert materialization."
+    },
+    {
+      "target": "StreamExecSort@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner only enables unbounded non-temporal streaming sort under internal testing flags."
+    },
+    {
+      "target": "StreamExecSort@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner only enables unbounded non-temporal streaming sort under internal testing flags."
+    },
+    {
+      "target": "StreamExecSortLimit@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecSortLimit@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecTableSourceScan@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecTableSourceScan@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecTemporalJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT o.id, o.v, u.rate FROM orders_wm AS o JOIN upsert_rates FOR SYSTEM_TIME AS OF o.rt AS u ON o.id = u.id",
+      "reason": "TemporalRowTimeJoinOperator buffers uncopied left and right input RowData references in heap MapState across watermarks."
+    },
+    {
+      "target": "StreamExecTemporalJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecTemporalSort@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT id, v FROM orders_wm ORDER BY rt ASC",
+      "reason": "RowTimeSortOperator appends uncopied input RowData references into heap MapState lists before watermark firing."
+    },
+    {
+      "target": "StreamExecTemporalSort@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecUnion@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecUnion@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecValues@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecValues@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecVectorSearchTableFunction@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "StreamExecVectorSearchTableFunction@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "StreamExecWatermarkAssigner@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWatermarkAssigner@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowAggregate@STREAM_HEAP",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner selects two-phase local-global window TVF aggregation by default unless local-global phase strategy is disabled."
+    },
+    {
+      "target": "StreamExecWindowAggregate@STREAM_SERIALIZING",
+      "state": "NEVER_EXERCISED",
+      "reason": "The planner selects two-phase local-global window TVF aggregation by default unless local-global phase strategy is disabled."
+    },
+    {
+      "target": "StreamExecWindowDeduplicate@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowDeduplicate@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowJoin@STREAM_HEAP",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT L.id, L.cnt, R.label FROM (SELECT id, COUNT(v) AS cnt, window_start, window_end FROM TABLE(TUMBLE(TABLE orders_wm, DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY id, window_start, window_end) AS L JOIN (SELECT id, MAX(tag) AS label, window_start, window_end FROM TABLE(TUMBLE(TABLE right_wm, DESCRIPTOR(rt), INTERVAL '5' SECOND)) GROUP BY id, window_start, window_end) AS R ON L.id = R.id AND L.window_start = R.window_start AND L.window_end = R.window_end",
+      "reason": "WindowJoinOperator buffers uncopied input RowData references in heap window list state until window firing."
+    },
+    {
+      "target": "StreamExecWindowJoin@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowRank@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowRank@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowTableFunction@STREAM_HEAP",
+      "state": "CHECKED"
+    },
+    {
+      "target": "StreamExecWindowTableFunction@STREAM_SERIALIZING",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecAdaptiveJoin@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecAdaptiveJoin@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecAsyncCalc@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "BatchExecAsyncCalc@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "BatchExecAsyncCorrelate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "BatchExecAsyncCorrelate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires user-supplied AsyncScalarFunction or AsyncTableFunction registration."
+    },
+    {
+      "target": "BatchExecBoundedStreamScan@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecBoundedStreamScan@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecCalc@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecCalc@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecCorrelate@BATCH_PIPELINED",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT a.id, a.v, b.cnt FROM (SELECT id, v FROM batch_orders WHERE id = 1) AS a, LATERAL TABLE(FinishCountUdtf(a.id)) AS b(cnt)",
+      "reason": "Generated batch correlate operator retains the filtered input row reference and reads it during TableFunction.finish()."
+    },
+    {
+      "target": "BatchExecCorrelate@BATCH_FUSED_OFCG",
+      "state": "KNOWN_UNSAFE",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "witness": "SELECT a.id, a.v, b.cnt FROM (SELECT id, v FROM batch_orders WHERE id = 1) AS a, LATERAL TABLE(FinishCountUdtf(a.id)) AS b(cnt)",
+      "reason": "Generated batch correlate operator retains the filtered input row reference and reads it during TableFunction.finish()."
+    },
+    {
+      "target": "BatchExecDynamicFilteringDataCollector@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecDynamicFilteringDataCollector@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecExchange@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecExchange@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecExecutionOrderEnforcer@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecExecutionOrderEnforcer@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecExpand@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecExpand@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecGlobalRuntimeFilterBuilder@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecGlobalRuntimeFilterBuilder@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecHashAggregate@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecHashAggregate@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecHashJoin@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Not triggered by the canonical single-MiniCluster SQL suite."
+    },
+    {
+      "target": "BatchExecHashJoin@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecHashWindowAggregate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Hash window aggregation requires fixed-length accumulators, whereas the suite's variable-length LISTAGG query selects BatchExecSortWindowAggregate."
+    },
+    {
+      "target": "BatchExecHashWindowAggregate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Hash window aggregation requires fixed-length accumulators, whereas the suite's variable-length LISTAGG query selects BatchExecSortWindowAggregate."
+    },
+    {
+      "target": "BatchExecInputAdapter@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecInputAdapter@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecLegacySink@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecLegacySink@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecLegacyTableSourceScan@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecLegacyTableSourceScan@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Deprecated legacy TableSource, TableSink, or DataStream scan node superseded by DynamicTableSource and DynamicTableSink."
+    },
+    {
+      "target": "BatchExecLimit@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecLimit@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecLocalRuntimeFilterBuilder@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecLocalRuntimeFilterBuilder@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecLookupJoin@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecLookupJoin@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecMLPredictTableFunction@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "BatchExecMLPredictTableFunction@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "BatchExecMatch@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Batch MATCH_RECOGNIZE translation throws TableException because the CEP runtime supports streaming only."
+    },
+    {
+      "target": "BatchExecMatch@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Batch MATCH_RECOGNIZE translation throws TableException because the CEP runtime supports streaming only."
+    },
+    {
+      "target": "BatchExecMultipleInput@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Not triggered by the canonical single-MiniCluster SQL suite."
+    },
+    {
+      "target": "BatchExecMultipleInput@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecNestedLoopJoin@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecNestedLoopJoin@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecOverAggregate@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecOverAggregate@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecPythonAsyncCalc@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonAsyncCalc@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonCalc@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonCalc@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonCorrelate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonCorrelate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonGroupAggregate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonGroupAggregate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonGroupWindowAggregate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonGroupWindowAggregate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonOverAggregate@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecPythonOverAggregate@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external Python Beam worker process."
+    },
+    {
+      "target": "BatchExecRank@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecRank@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecRuntimeFilter@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecRuntimeFilter@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires AdaptiveBatchScheduler dynamic graph or runtime-filter coordinator outside a static MiniCluster query."
+    },
+    {
+      "target": "BatchExecScriptTransform@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Hive dialect SCRIPT TRANSFORM requires external shell process execution."
+    },
+    {
+      "target": "BatchExecScriptTransform@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Hive dialect SCRIPT TRANSFORM requires external shell process execution."
+    },
+    {
+      "target": "BatchExecSink@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSink@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSort@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSort@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortAggregate@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortAggregate@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortLimit@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortLimit@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortMergeJoin@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortMergeJoin@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortWindowAggregate@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecSortWindowAggregate@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecTableSourceScan@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecTableSourceScan@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecUnion@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecUnion@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecValues@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecValues@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecVectorSearchTableFunction@BATCH_PIPELINED",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "BatchExecVectorSearchTableFunction@BATCH_FUSED_OFCG",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "BatchExecWindowTableFunction@BATCH_PIPELINED",
+      "state": "CHECKED"
+    },
+    {
+      "target": "BatchExecWindowTableFunction@BATCH_FUSED_OFCG",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:ARRAY_AGG@AGG_PTF",
+      "state": "KNOWN_UNSAFE",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-40735",
+      "witness": "SELECT ARRAY_AGG(payload) FROM batch_bytes_witness",
+      "reason": "ArrayAggFunction retains uncopied byte[] element references in batch (FLINK-42168) and shares mutable LinkedList accumulators across heap OVER state (FLINK-40735)."
+    },
+    {
+      "target": "FUNC:AVG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_AND_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_AND_CARDINALITY_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_BUILD_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_BUILD_CARDINALITY_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_OR_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_OR_CARDINALITY_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_XOR_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:BITMAP_XOR_CARDINALITY_AGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:COLLECT@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:COUNT@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:DEDUPLICATE@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:DISTINCT@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:FIRST_VALUE@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:FROM_CHANGELOG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:INTERNAL_WELFORD_M2@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:JSON_ARRAYAGG_ABSENT_ON_NULL@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:JSON_ARRAYAGG_NULL_ON_NULL@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:JSON_OBJECTAGG_ABSENT_ON_NULL@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:JSON_OBJECTAGG_NULL_ON_NULL@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:LAG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:LAST_VALUE@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:LEAD@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:LISTAGG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:MAX@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:MIN@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:ML_PREDICT@AGG_PTF",
+      "state": "NEVER_EXERCISED",
+      "reason": "Requires an external ModelProvider or VectorSearch catalog endpoint."
+    },
+    {
+      "target": "FUNC:PERCENTILE@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:SNAPSHOT@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:STDDEV_POP@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:STDDEV_SAMP@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:SUM@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:SUM0@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:TO_APPEND@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:TO_CHANGELOG@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:VAR_POP@AGG_PTF",
+      "state": "CHECKED"
+    },
+    {
+      "target": "FUNC:VAR_SAMP@AGG_PTF",
+      "state": "CHECKED"
+    }
+  ]
+}
