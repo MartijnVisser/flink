@@ -18,6 +18,7 @@
 
 package org.apache.flink.table.runtime.operators.multipleinput;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.ExecutionConfig;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.streaming.api.graph.StreamConfig;
@@ -44,6 +45,8 @@ import org.apache.flink.table.runtime.operators.multipleinput.output.FirstInputO
 import org.apache.flink.table.runtime.operators.multipleinput.output.OneInputStreamOperatorOutput;
 import org.apache.flink.table.runtime.operators.multipleinput.output.SecondInputOfTwoInputStreamOperatorOutput;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.IdentityHashMap;
@@ -59,6 +62,23 @@ import static org.apache.flink.util.Preconditions.checkArgument;
 /** Base {@link MultipleInputStreamOperator} to handle multiple inputs in table module. */
 public abstract class MultipleInputStreamOperatorBase extends AbstractStreamOperatorV2<RowData>
         implements MultipleInputStreamOperator<RowData> {
+
+    /** Construction-time-only test hook for intercepting internal sub-operator edges. */
+    @Internal
+    public interface EdgeOutputInterceptor {
+        Output<StreamRecord<RowData>> wrapEdgeOutput(
+                StreamOperator<RowData> targetOperator,
+                int inputId,
+                TypeSerializer<RowData> serializer,
+                Output<StreamRecord<RowData>> delegate);
+    }
+
+    private static volatile @Nullable EdgeOutputInterceptor edgeOutputInterceptor;
+
+    @Internal
+    public static void setEdgeOutputInterceptor(@Nullable EdgeOutputInterceptor interceptor) {
+        edgeOutputInterceptor = interceptor;
+    }
 
     private final List<InputSpec> inputSpecs;
 
@@ -228,18 +248,26 @@ public abstract class MultipleInputStreamOperatorBase extends AbstractStreamOper
                     TableOperatorWrapper.Edge edge = wrapper.getOutputEdges().get(i);
                     int inputId = edge.getInputId();
                     StreamOperator<RowData> outputOperator = edge.getTarget().getStreamOperator();
+                    EdgeOutputInterceptor interceptor = edgeOutputInterceptor;
+                    TypeSerializer<RowData> serializer =
+                            (!isObjectReuseEnabled || interceptor != null)
+                                    ? (TypeSerializer<RowData>)
+                                            edge.getSource()
+                                                    .getOutputType()
+                                                    .createSerializer(
+                                                            executionConfig.getSerializerConfig())
+                                    : null;
                     if (isObjectReuseEnabled) {
                         outputs[i] = createOutput(outputOperator, inputId);
                     } else {
                         // the source's output type info is equal to the target's type info for the
                         // corresponding index
-                        TypeSerializer<RowData> serializer =
-                                (TypeSerializer<RowData>)
-                                        edge.getSource()
-                                                .getOutputType()
-                                                .createSerializer(
-                                                        executionConfig.getSerializerConfig());
                         outputs[i] = createCopyingOutput(serializer, outputOperator, inputId);
+                    }
+                    if (interceptor != null) {
+                        outputs[i] =
+                                interceptor.wrapEdgeOutput(
+                                        outputOperator, inputId, serializer, outputs[i]);
                     }
                 }
                 if (outputs.length == 1) {

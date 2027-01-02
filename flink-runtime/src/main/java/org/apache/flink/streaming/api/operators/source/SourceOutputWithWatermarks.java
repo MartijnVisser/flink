@@ -28,6 +28,10 @@ import org.apache.flink.streaming.runtime.io.PushingAsyncDataInput;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.ExceptionInChainedOperatorException;
 
+import javax.annotation.Nullable;
+
+import java.util.function.UnaryOperator;
+
 import static org.apache.flink.util.Preconditions.checkNotNull;
 
 /**
@@ -58,6 +62,15 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
 @Internal
 public class SourceOutputWithWatermarks<T> implements SourceOutput<T> {
 
+    private static volatile @Nullable UnaryOperator<WatermarkGenerator<?>>
+            watermarkGeneratorInterceptor;
+
+    @Internal
+    public static void setWatermarkGeneratorInterceptor(
+            @Nullable UnaryOperator<WatermarkGenerator<?>> interceptor) {
+        watermarkGeneratorInterceptor = interceptor;
+    }
+
     private final PushingAsyncDataInput.DataOutput<T> recordsOutput;
 
     private final TimestampAssigner<T> timestampAssigner;
@@ -85,7 +98,14 @@ public class SourceOutputWithWatermarks<T> implements SourceOutput<T> {
         this.onEventWatermarkOutput = checkNotNull(onEventWatermarkOutput);
         this.periodicWatermarkOutput = checkNotNull(periodicWatermarkOutput);
         this.timestampAssigner = checkNotNull(timestampAssigner);
-        this.watermarkGenerator = checkNotNull(watermarkGenerator);
+        WatermarkGenerator<T> checkedGenerator = checkNotNull(watermarkGenerator);
+        UnaryOperator<WatermarkGenerator<?>> interceptor = watermarkGeneratorInterceptor;
+        @SuppressWarnings("unchecked")
+        WatermarkGenerator<T> effectiveGenerator =
+                interceptor != null
+                        ? (WatermarkGenerator<T>) interceptor.apply(checkedGenerator)
+                        : checkedGenerator;
+        this.watermarkGenerator = effectiveGenerator;
         this.reusingRecord = new StreamRecord<>(null);
     }
 

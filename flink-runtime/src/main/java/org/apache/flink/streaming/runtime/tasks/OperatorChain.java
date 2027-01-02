@@ -18,6 +18,7 @@
 
 package org.apache.flink.streaming.runtime.tasks;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.java.tuple.Tuple2;
@@ -112,6 +113,36 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
         implements BoundedMultiInput, Closeable {
 
     private static final Logger LOG = LoggerFactory.getLogger(OperatorChain.class);
+
+    /**
+     * Construction-time-only test hook for intercepting chained and broadcast operator outputs.
+     * {@code null} in production, adding zero per-record overhead.
+     */
+    @Internal
+    public interface ChainingOutputInterceptor {
+        <T> OutputWithChainingCheck<StreamRecord<T>> wrapChainedOutput(
+                Object targetOperator,
+                int inputId,
+                @Nullable TypeSerializer<T> serializer,
+                boolean objectReuseEnabled,
+                OutputWithChainingCheck<StreamRecord<T>> delegate);
+
+        default <T> WatermarkGaugeExposingOutput<StreamRecord<T>> wrapBroadcastOutput(
+                Object sourceOperator,
+                OutputWithChainingCheck<StreamRecord<T>>[] branches,
+                boolean objectReuseEnabled,
+                WatermarkGaugeExposingOutput<StreamRecord<T>> delegate) {
+            return delegate;
+        }
+    }
+
+    private static volatile @Nullable ChainingOutputInterceptor chainingOutputInterceptor;
+
+    @Internal
+    public static void setChainingOutputInterceptor(
+            @Nullable ChainingOutputInterceptor interceptor) {
+        chainingOutputInterceptor = interceptor;
+    }
 
     protected final RecordWriterOutput<?>[] streamOutputs;
 
@@ -635,6 +666,7 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
                             sourceInputConfig,
                             userCodeClassloader,
                             getFinishedOnRestoreInputOrDefault(operatorInputs.get(inputId)),
+                            inputId + 1,
                             multipleInputOperator.getMetricGroup(),
                             outputTag);
 
@@ -712,13 +744,15 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
             StreamConfig sourceInputConfig,
             ClassLoader userCodeClassloader,
             Input input,
+            int inputId,
             OperatorMetricGroup metricGroup,
             OutputTag outputTag) {
 
         Counter recordsOutCounter = getOperatorRecordsOutCounter(containingTask, sourceInputConfig);
 
-        WatermarkGaugeExposingOutput<StreamRecord> chainedSourceOutput;
-        if (containingTask.getExecutionConfig().isObjectReuseEnabled()) {
+        boolean objectReuse = containingTask.getExecutionConfig().isObjectReuseEnabled();
+        OutputWithChainingCheck<StreamRecord> chainedSourceOutput;
+        if (objectReuse) {
             chainedSourceOutput =
                     new ChainingOutput(input, recordsOutCounter, metricGroup, outputTag);
         } else {
@@ -727,6 +761,24 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
             chainedSourceOutput =
                     new CopyingChainingOutput(
                             input, inSerializer, recordsOutCounter, metricGroup, outputTag);
+        }
+        ChainingOutputInterceptor interceptor = chainingOutputInterceptor;
+        if (interceptor != null) {
+            @SuppressWarnings("unchecked")
+            TypeSerializer<Object> ser =
+                    (TypeSerializer<Object>)
+                            sourceInputConfig.getTypeSerializerOut(userCodeClassloader);
+            @SuppressWarnings("unchecked")
+            OutputWithChainingCheck<StreamRecord<Object>> typedSourceOut =
+                    (OutputWithChainingCheck<StreamRecord<Object>>)
+                            (OutputWithChainingCheck<?>) chainedSourceOutput;
+            @SuppressWarnings("unchecked")
+            OutputWithChainingCheck<StreamRecord> wrapped =
+                    (OutputWithChainingCheck<StreamRecord>)
+                            (OutputWithChainingCheck<?>)
+                                    interceptor.wrapChainedOutput(
+                                            input, inputId, ser, objectReuse, typedSourceOut);
+            chainedSourceOutput = wrapped;
         }
         /**
          * Chained sources are closed when {@link
@@ -809,17 +861,26 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
             // If the chaining output does not copy we need to copy in the broadcast output,
             // otherwise multi-chaining would not work correctly.
             Counter numRecordsOutForTask = createNumRecordsOutCounter(containingTask);
-            if (containingTask.getExecutionConfig().isObjectReuseEnabled()) {
-                result =
-                        closer.register(
-                                new CopyingBroadcastingOutputCollector<>(
-                                        allOutputsArray, numRecordsOutForTask));
+            boolean objectReuse = containingTask.getExecutionConfig().isObjectReuseEnabled();
+            WatermarkGaugeExposingOutput<StreamRecord<T>> broadcast;
+            if (objectReuse) {
+                broadcast =
+                        new CopyingBroadcastingOutputCollector<>(
+                                allOutputsArray, numRecordsOutForTask);
             } else {
-                result =
-                        closer.register(
-                                new BroadcastingOutputCollector<>(
-                                        allOutputsArray, numRecordsOutForTask));
+                broadcast =
+                        new BroadcastingOutputCollector<>(allOutputsArray, numRecordsOutForTask);
             }
+            ChainingOutputInterceptor interceptor = chainingOutputInterceptor;
+            if (interceptor != null) {
+                broadcast =
+                        interceptor.wrapBroadcastOutput(
+                                operatorConfig.getOperatorName(),
+                                allOutputsArray,
+                                objectReuse,
+                                broadcast);
+            }
+            result = closer.register(broadcast);
         }
 
         if (shouldAddMetric) {
@@ -962,8 +1023,9 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
             recordsOutCounter = getOperatorRecordsOutCounter(containingTask, prevOperatorConfig);
         }
 
-        WatermarkGaugeExposingOutput<StreamRecord<IN>> currentOperatorOutput;
-        if (containingTask.getExecutionConfig().isObjectReuseEnabled()) {
+        boolean objectReuse = containingTask.getExecutionConfig().isObjectReuseEnabled();
+        OutputWithChainingCheck<StreamRecord<IN>> currentOperatorOutput;
+        if (objectReuse) {
             currentOperatorOutput =
                     new ChainingOutput<>(
                             operator, recordsOutCounter, operator.getMetricGroup(), outputTag);
@@ -977,6 +1039,13 @@ public abstract class OperatorChain<OUT, OP extends StreamOperator<OUT>>
                             recordsOutCounter,
                             operator.getMetricGroup(),
                             outputTag);
+        }
+        ChainingOutputInterceptor interceptor = chainingOutputInterceptor;
+        if (interceptor != null) {
+            TypeSerializer<IN> ser = operatorConfig.getTypeSerializerIn1(userCodeClassloader);
+            currentOperatorOutput =
+                    interceptor.wrapChainedOutput(
+                            operator, 1, ser, objectReuse, currentOperatorOutput);
         }
 
         // wrap watermark gauges since registered metrics must be unique

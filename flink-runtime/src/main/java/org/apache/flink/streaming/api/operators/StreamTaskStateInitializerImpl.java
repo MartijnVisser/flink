@@ -18,6 +18,7 @@
 
 package org.apache.flink.streaming.api.operators;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
@@ -94,6 +95,25 @@ import static org.apache.flink.runtime.state.StateUtil.unexpectedStateHandleExce
  * everything required to restore state in the backends from checkpoints or savepoints.
  */
 public class StreamTaskStateInitializerImpl implements StreamTaskStateInitializer {
+
+    /** Construction-time test hook for wrapping state backends during task initialization. */
+    @Internal
+    public interface StateBackendInterceptor {
+        CheckpointableKeyedStateBackend<?> wrapKeyedStateBackend(
+                String operatorIdentifierText,
+                @Nullable TypeSerializer<?> keySerializer,
+                CheckpointableKeyedStateBackend<?> backend);
+
+        OperatorStateBackend wrapOperatorStateBackend(
+                String operatorIdentifierText, OperatorStateBackend backend);
+    }
+
+    @Nullable private static volatile StateBackendInterceptor stateBackendInterceptor;
+
+    @Internal
+    public static void setStateBackendInterceptor(@Nullable StateBackendInterceptor interceptor) {
+        stateBackendInterceptor = interceptor;
+    }
 
     /**
      * The environment of the task. This is required as parameter to construct state backends via
@@ -227,6 +247,12 @@ public class StreamTaskStateInitializerImpl implements StreamTaskStateInitialize
                                 managedMemoryFraction,
                                 statsCollector,
                                 StateBackend::createKeyedStateBackend);
+                StateBackendInterceptor keyedHook = stateBackendInterceptor;
+                if (keyedHook != null && keyedStatedBackend != null) {
+                    keyedStatedBackend =
+                            keyedHook.wrapKeyedStateBackend(
+                                    operatorIdentifierText, keySerializer, keyedStatedBackend);
+                }
             }
 
             // -------------- Operator State Backend --------------
@@ -236,6 +262,12 @@ public class StreamTaskStateInitializerImpl implements StreamTaskStateInitialize
                             prioritizedOperatorSubtaskStates,
                             streamTaskCloseableRegistry,
                             statsCollector);
+            StateBackendInterceptor operatorHook = stateBackendInterceptor;
+            if (operatorHook != null && operatorStateBackend != null) {
+                operatorStateBackend =
+                        operatorHook.wrapOperatorStateBackend(
+                                operatorIdentifierText, operatorStateBackend);
+            }
 
             // -------------- Raw State Streams --------------
             rawKeyedStateInputs =

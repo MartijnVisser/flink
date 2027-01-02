@@ -18,6 +18,7 @@
 
 package org.apache.flink.streaming.api.operators.sort;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.ExecutionConfig;
 import org.apache.flink.api.common.typeutils.TypeComparator;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
@@ -47,6 +48,7 @@ import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.MutableObjectIterator;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
@@ -67,9 +69,29 @@ import java.util.concurrent.CompletableFuture;
  * @param <T> The type of the value in incoming {@link StreamRecord StreamRecords}.
  * @param <K> The type of the key.
  */
+@Internal
 public final class SortingDataInput<T, K> implements StreamTaskInput<T> {
 
+    /** Construction/task-time test hook for intercepting sorted record emissions. */
+    @Internal
+    public interface DataOutputInterceptor {
+        <T> DataOutput<T> wrapDataOutput(
+                TypeSerializer<T> valueSerializer, boolean objectReuseEnabled, DataOutput<T> out);
+    }
+
+    private static volatile @Nullable DataOutputInterceptor dataOutputInterceptor;
+
+    @Internal
+    public static void setDataOutputInterceptor(@Nullable DataOutputInterceptor interceptor) {
+        dataOutputInterceptor = interceptor;
+    }
+
     private final StreamTaskInput<T> wrappedInput;
+    private final TypeSerializer<T> typeSerializer;
+    private final boolean objectReuse;
+    @Nullable private final DataOutputInterceptor activeOutputInterceptor;
+    @Nullable private DataOutput<T> cachedRawOutput;
+    @Nullable private DataOutput<T> cachedWrappedOutput;
     private final PushSorter<Tuple2<byte[], StreamRecord<T>>> sorter;
     private final KeySelector<T, K> keySelector;
     private final TypeSerializer<K> keySerializer;
@@ -93,6 +115,9 @@ public final class SortingDataInput<T, K> implements StreamTaskInput<T> {
             ExecutionConfig executionConfig) {
         try {
             this.forwardingDataOutput = new ForwardingDataOutput();
+            this.typeSerializer = typeSerializer;
+            this.objectReuse = objectReuse;
+            this.activeOutputInterceptor = dataOutputInterceptor;
             this.keySelector = keySelector;
             this.keySerializer = keySerializer;
             int keyLength = keySerializer.getLength();
@@ -219,7 +244,17 @@ public final class SortingDataInput<T, K> implements StreamTaskInput<T> {
 
         Tuple2<byte[], StreamRecord<T>> next = sortedInput.next();
         if (next != null) {
-            output.emitRecord(next.f1);
+            DataOutput<T> targetOutput = output;
+            if (activeOutputInterceptor != null) {
+                if (output != cachedRawOutput) {
+                    cachedRawOutput = output;
+                    cachedWrappedOutput =
+                            activeOutputInterceptor.wrapDataOutput(
+                                    typeSerializer, objectReuse, output);
+                }
+                targetOutput = cachedWrappedOutput;
+            }
+            targetOutput.emitRecord(next.f1);
             return DataInputStatus.MORE_AVAILABLE;
         } else {
             emittedLast = true;

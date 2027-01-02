@@ -17,6 +17,7 @@
 
 package org.apache.flink.streaming.runtime.io;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.Input;
 import org.apache.flink.streaming.api.operators.KeyContextHandler;
@@ -28,8 +29,27 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.util.FlinkRuntimeException;
 import org.apache.flink.util.function.ThrowingConsumer;
 
+import javax.annotation.Nullable;
+
 /** Utility class for creating record processor for {@link Input} {@link StreamOperator}. */
 public class RecordProcessorUtils {
+
+    /** Construction-time test hook for intercepting task-head and chained record processors. */
+    @Internal
+    public interface RecordProcessorInterceptor {
+        <T> ThrowingConsumer<StreamRecord<T>, Exception> wrapRecordProcessor(
+                Object targetOperator,
+                int inputId,
+                ThrowingConsumer<StreamRecord<T>, Exception> processor);
+    }
+
+    @Nullable private static volatile RecordProcessorInterceptor recordProcessorInterceptor;
+
+    @Internal
+    public static void setRecordProcessorInterceptor(
+            @Nullable RecordProcessorInterceptor interceptor) {
+        recordProcessorInterceptor = interceptor;
+    }
 
     private static final String METHOD_SET_KEY_CONTEXT_ELEMENT = "setKeyContextElement";
     private static final String METHOD_SET_KEY_CONTEXT_ELEMENT1 = "setKeyContextElement1";
@@ -53,17 +73,21 @@ public class RecordProcessorUtils {
                             && !((KeyContextHandler) input).hasKeyContext();
         }
 
+        ThrowingConsumer<StreamRecord<T>, Exception> processor;
         if (canOmitSetKeyContext) {
-            return input::processElement;
+            processor = input::processElement;
         } else if (input instanceof AsyncKeyOrderedProcessing
                 && ((AsyncKeyOrderedProcessing) input).isAsyncKeyOrderedProcessingEnabled()) {
-            return ((AsyncKeyOrderedProcessing) input).getRecordProcessor(1);
+            processor = ((AsyncKeyOrderedProcessing) input).getRecordProcessor(1);
         } else {
-            return record -> {
-                input.setKeyContextElement(record);
-                input.processElement(record);
-            };
+            processor =
+                    record -> {
+                        input.setKeyContextElement(record);
+                        input.processElement(record);
+                    };
         }
+        RecordProcessorInterceptor hook = recordProcessorInterceptor;
+        return hook != null ? hook.wrapRecordProcessor(input, 1, processor) : processor;
     }
 
     /**
@@ -84,17 +108,21 @@ public class RecordProcessorUtils {
                             && !((KeyContextHandler) operator).hasKeyContext1();
         }
 
+        ThrowingConsumer<StreamRecord<T>, Exception> processor;
         if (canOmitSetKeyContext) {
-            return operator::processElement1;
+            processor = operator::processElement1;
         } else if (operator instanceof AsyncKeyOrderedProcessing
                 && ((AsyncKeyOrderedProcessing) operator).isAsyncKeyOrderedProcessingEnabled()) {
-            return ((AsyncKeyOrderedProcessing) operator).getRecordProcessor(1);
+            processor = ((AsyncKeyOrderedProcessing) operator).getRecordProcessor(1);
         } else {
-            return record -> {
-                operator.setKeyContextElement1(record);
-                operator.processElement1(record);
-            };
+            processor =
+                    record -> {
+                        operator.setKeyContextElement1(record);
+                        operator.processElement1(record);
+                    };
         }
+        RecordProcessorInterceptor hook = recordProcessorInterceptor;
+        return hook != null ? hook.wrapRecordProcessor(operator, 1, processor) : processor;
     }
 
     /**
@@ -115,17 +143,21 @@ public class RecordProcessorUtils {
                             && !((KeyContextHandler) operator).hasKeyContext2();
         }
 
+        ThrowingConsumer<StreamRecord<T>, Exception> processor;
         if (canOmitSetKeyContext) {
-            return operator::processElement2;
+            processor = operator::processElement2;
         } else if (operator instanceof AsyncKeyOrderedProcessing
                 && ((AsyncKeyOrderedProcessing) operator).isAsyncKeyOrderedProcessingEnabled()) {
-            return ((AsyncKeyOrderedProcessing) operator).getRecordProcessor(2);
+            processor = ((AsyncKeyOrderedProcessing) operator).getRecordProcessor(2);
         } else {
-            return record -> {
-                operator.setKeyContextElement2(record);
-                operator.processElement2(record);
-            };
+            processor =
+                    record -> {
+                        operator.setKeyContextElement2(record);
+                        operator.processElement2(record);
+                    };
         }
+        RecordProcessorInterceptor hook = recordProcessorInterceptor;
+        return hook != null ? hook.wrapRecordProcessor(operator, 2, processor) : processor;
     }
 
     private static boolean canOmitSetKeyContext(

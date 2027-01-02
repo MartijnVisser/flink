@@ -77,6 +77,30 @@ public final class MemorySegment {
     private static final boolean checkMultipleFree =
             System.getProperties().containsKey(CHECK_MULTIPLE_FREE_PROPERTY);
 
+    /** Cold-path test hook invoked only when accessing an already-freed segment. */
+    @Nullable private static volatile Consumer<MemorySegment> freedAccessListener;
+
+    @Internal
+    public static void setFreedAccessListener(@Nullable Consumer<MemorySegment> listener) {
+        freedAccessListener = listener;
+    }
+
+    private void notifyFreedAccess() {
+        Consumer<MemorySegment> listener = freedAccessListener;
+        if (listener != null) {
+            listener.accept(this);
+        }
+    }
+
+    private IllegalStateException segFreed(String message) {
+        notifyFreedAccess();
+        return new IllegalStateException(message);
+    }
+
+    private IllegalStateException segFreed() {
+        return segFreed("segment has been freed");
+    }
+
     /** The unsafe handle for transparent memory copied (heap / off-heap). */
     @SuppressWarnings("restriction")
     private static final sun.misc.Unsafe UNSAFE = MemoryUtils.UNSAFE;
@@ -342,7 +366,7 @@ public final class MemorySegment {
                 }
             }
         } else {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         }
     }
 
@@ -384,7 +408,7 @@ public final class MemorySegment {
         if (index >= 0 && pos < addressLimit) {
             return UNSAFE.getByte(heapMemory, pos);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -404,7 +428,7 @@ public final class MemorySegment {
         if (index >= 0 && pos < addressLimit) {
             UNSAFE.putByte(heapMemory, pos, b);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -462,7 +486,7 @@ public final class MemorySegment {
             final long arrayAddress = BYTE_ARRAY_BASE_OFFSET + offset;
             UNSAFE.copyMemory(heapMemory, pos, dst, arrayAddress, length);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             throw new IndexOutOfBoundsException(
                     String.format(
@@ -495,7 +519,7 @@ public final class MemorySegment {
             final long arrayAddress = BYTE_ARRAY_BASE_OFFSET + offset;
             UNSAFE.copyMemory(src, arrayAddress, heapMemory, pos, length);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -540,7 +564,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 2) {
             return UNSAFE.getChar(heapMemory, pos);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("This segment has been freed.");
+            throw segFreed("This segment has been freed.");
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -603,7 +627,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 2) {
             UNSAFE.putChar(heapMemory, pos, value);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -666,7 +690,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 2) {
             return UNSAFE.getShort(heapMemory, pos);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -729,7 +753,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 2) {
             UNSAFE.putShort(heapMemory, pos, value);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -796,7 +820,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 4) {
             return UNSAFE.getInt(heapMemory, pos);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -863,7 +887,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 4) {
             UNSAFE.putInt(heapMemory, pos, value);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -930,7 +954,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 8) {
             return UNSAFE.getLong(heapMemory, pos);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -997,7 +1021,7 @@ public final class MemorySegment {
         if (index >= 0 && pos <= addressLimit - 8) {
             UNSAFE.putLong(heapMemory, pos, value);
         } else if (address > addressLimit) {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         } else {
             // index is in fact invalid
             throw new IndexOutOfBoundsException();
@@ -1272,7 +1296,7 @@ public final class MemorySegment {
                 }
             }
         } else {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         }
     }
 
@@ -1303,7 +1327,7 @@ public final class MemorySegment {
                 }
             }
         } else {
-            throw new IllegalStateException("segment has been freed");
+            throw segFreed();
         }
     }
 
@@ -1348,7 +1372,7 @@ public final class MemorySegment {
                 UNSAFE.copyMemory(heapMemory, sourcePointer, null, targetPointer, numBytes);
                 target.position(targetOffset + numBytes);
             } else if (address > addressLimit) {
-                throw new IllegalStateException("segment has been freed");
+                throw segFreed();
             } else {
                 throw new IndexOutOfBoundsException();
             }
@@ -1404,7 +1428,7 @@ public final class MemorySegment {
                 UNSAFE.copyMemory(null, sourcePointer, heapMemory, targetPointer, numBytes);
                 source.position(sourceOffset + numBytes);
             } else if (address > addressLimit) {
-                throw new IllegalStateException("segment has been freed");
+                throw segFreed();
             } else {
                 throw new IndexOutOfBoundsException();
             }
@@ -1448,9 +1472,9 @@ public final class MemorySegment {
                 && otherPointer <= target.addressLimit - numBytes) {
             UNSAFE.copyMemory(thisHeapRef, thisPointer, otherHeapRef, otherPointer, numBytes);
         } else if (this.address > this.addressLimit) {
-            throw new IllegalStateException("this memory segment has been freed.");
+            throw this.segFreed("this memory segment has been freed.");
         } else if (target.address > target.addressLimit) {
-            throw new IllegalStateException("target memory segment has been freed.");
+            throw target.segFreed("target memory segment has been freed.");
         } else {
             throw new IndexOutOfBoundsException(
                     String.format(
@@ -1474,6 +1498,9 @@ public final class MemorySegment {
     public void copyToUnsafe(int offset, Object target, int targetPointer, int numBytes) {
         final long thisPointer = this.address + offset;
         if (thisPointer + numBytes > addressLimit) {
+            if (this.address > this.addressLimit) {
+                notifyFreedAccess();
+            }
             throw new IndexOutOfBoundsException(
                     String.format(
                             "offset=%d, numBytes=%d, address=%d", offset, numBytes, this.address));
@@ -1495,6 +1522,9 @@ public final class MemorySegment {
     public void copyFromUnsafe(int offset, Object source, int sourcePointer, int numBytes) {
         final long thisPointer = this.address + offset;
         if (thisPointer + numBytes > addressLimit) {
+            if (this.address > this.addressLimit) {
+                notifyFreedAccess();
+            }
             throw new IndexOutOfBoundsException(
                     String.format(
                             "offset=%d, numBytes=%d, address=%d", offset, numBytes, this.address));
@@ -1586,9 +1616,9 @@ public final class MemorySegment {
                         tempBuffer, BYTE_ARRAY_BASE_OFFSET, seg2.heapMemory, otherPos, len);
                 return;
             } else if (this.address > this.addressLimit) {
-                throw new IllegalStateException("this memory segment has been freed.");
+                throw this.segFreed("this memory segment has been freed.");
             } else if (seg2.address > seg2.addressLimit) {
-                throw new IllegalStateException("other memory segment has been freed.");
+                throw seg2.segFreed("other memory segment has been freed.");
             }
         }
 
@@ -1618,6 +1648,14 @@ public final class MemorySegment {
                     seg2.getArray(),
                     offset2,
                     offset2 + length);
+        }
+        if (length == 0) {
+            if (this.address > this.addressLimit) {
+                this.notifyFreedAccess();
+            }
+            if (seg2.address > seg2.addressLimit) {
+                seg2.notifyFreedAccess();
+            }
         }
 
         int i = 0;

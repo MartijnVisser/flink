@@ -18,6 +18,7 @@
 
 package org.apache.flink.table.runtime.operators.join.lookup;
 
+import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.functions.util.FunctionUtils;
@@ -31,9 +32,21 @@ import org.apache.flink.table.runtime.generated.GeneratedFunction;
 import org.apache.flink.table.runtime.operators.AbstractFunctionRunner;
 import org.apache.flink.util.Collector;
 
+import javax.annotation.Nullable;
+
+import java.util.function.UnaryOperator;
+
 /** The join runner to lookup the dimension table. */
 public class LookupJoinRunner extends AbstractFunctionRunner {
     private static final long serialVersionUID = -4521543015709964733L;
+
+    @Nullable private static volatile UnaryOperator<Collector<RowData>> fetcherCollectorInterceptor;
+
+    @Internal
+    public static void setFetcherCollectorInterceptor(
+            @Nullable UnaryOperator<Collector<RowData>> interceptor) {
+        fetcherCollectorInterceptor = interceptor;
+    }
 
     private final GeneratedCollector<ListenableCollector<RowData>> generatedCollector;
     private final GeneratedFunction<FilterCondition> generatedPreFilterCondition;
@@ -45,6 +58,7 @@ public class LookupJoinRunner extends AbstractFunctionRunner {
     protected transient JoinedRowData outRow;
     protected transient FilterCondition preFilterCondition;
     protected transient GenericRowData nullRow;
+    @Nullable private transient UnaryOperator<Collector<RowData>> activeFetcherCollectorInterceptor;
 
     public LookupJoinRunner(
             GeneratedFunction<FlatMapFunction<RowData, RowData>> generatedFetcher,
@@ -75,6 +89,7 @@ public class LookupJoinRunner extends AbstractFunctionRunner {
 
         this.nullRow = new GenericRowData(tableFieldsCount);
         this.outRow = new JoinedRowData();
+        this.activeFetcherCollectorInterceptor = fetcherCollectorInterceptor;
     }
 
     @Override
@@ -102,7 +117,12 @@ public class LookupJoinRunner extends AbstractFunctionRunner {
 
     public void doFetch(RowData in) throws Exception {
         // fetcher has copied the input field when object reuse is enabled
-        fetcher.flatMap(in, getFetcherCollector());
+        Collector<RowData> targetCollector = getFetcherCollector();
+        UnaryOperator<Collector<RowData>> hook = activeFetcherCollectorInterceptor;
+        if (hook != null) {
+            targetCollector = hook.apply(targetCollector);
+        }
+        fetcher.flatMap(in, targetCollector);
     }
 
     public void padNullForLeftJoin(RowData in, Collector<RowData> out) {

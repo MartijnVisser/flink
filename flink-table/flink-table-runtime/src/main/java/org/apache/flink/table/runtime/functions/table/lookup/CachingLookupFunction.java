@@ -37,6 +37,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.function.BiFunction;
 
 import static org.apache.flink.runtime.metrics.groups.InternalCacheMetricGroup.UNINITIALIZED;
 import static org.apache.flink.util.Preconditions.checkNotNull;
@@ -54,6 +55,14 @@ public class CachingLookupFunction extends LookupFunction {
 
     // Constants
     public static final String LOOKUP_CACHE_METRIC_GROUP_NAME = "cache";
+
+    private static volatile @Nullable BiFunction<String, LookupCache, LookupCache> cacheInterceptor;
+
+    @Internal
+    public static void setCacheInterceptor(
+            @Nullable BiFunction<String, LookupCache, LookupCache> interceptor) {
+        cacheInterceptor = interceptor;
+    }
 
     // The actual user-provided lookup function
     @Nullable private final LookupFunction delegate;
@@ -110,6 +119,10 @@ public class CachingLookupFunction extends LookupFunction {
         }
         // Initialize cache and the delegating function
         cache.open(cacheMetricGroup);
+        BiFunction<String, LookupCache, LookupCache> interceptor = cacheInterceptor;
+        if (interceptor != null) {
+            cache = interceptor.apply(cacheIdentifier, cache);
+        }
         if (delegate != null) {
             delegate.open(context);
         }
