@@ -32,6 +32,10 @@ on:
         description: "The Java version to use."
         default: 17
         type: number
+      run_sql_object_reuse_check:
+        description: "Whether to run the nightly SQL object-reuse verification job."
+        default: false
+        type: boolean
     secrets:
       s3_bucket:
         required: false
@@ -337,6 +341,84 @@ jobs:
         with:
           path: ${{ env.MAVEN_REPO_FOLDER }}
           key: ${{ steps.job-init.outputs.maven-cache-key }}
+
+  sql_object_reuse_check:
+    name: "Test SQL object reuse"
+    if: ${{ inputs.run_sql_object_reuse_check }}
+    needs: compile
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    container:
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
+      options: --init --privileged
+      volumes:
+        - /mnt:/root
+    env:
+      GHA_JOB_TIMEOUT: 90
+    steps:
+      - name: "Flink Checkout"
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            .mvn
+            .scalafmt.conf
+            tools
+
+      - name: "Initialize job"
+        id: job-init
+        uses: "./.github/actions/job_init"
+        with:
+          jdk_version: ${{ inputs.jdk_version }}
+          maven_repo_folder: ${{ env.MAVEN_REPO_FOLDER }}
+          source_directory: ${{ env.MOUNTED_WORKING_DIR }}
+          target_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+
+      - name: "Set coredump pattern"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: sudo sysctl -w kernel.core_pattern=core.%p
+
+      - name: "Download build artifacts from compile job"
+        uses: actions/download-artifact@v8
+        with:
+          name: build-artifacts-${{ needs.compile.outputs.stringified-workflow-name }}-${{ github.run_number }}
+          path: ${{ env.FLINK_ARTIFACT_DIR }}
+
+      - name: "Unpack build artifact"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: |
+          ./tools/ci/unpack_build_artifact.sh
+
+      - name: "Create non-root user for test execution"
+        run: |
+          useradd -m -u 1001 flink
+          echo "flink ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          mkdir -p \
+            ${{ env.CONTAINER_LOCAL_WORKING_DIR }} \
+            ${{ env.MAVEN_REPO_FOLDER }}
+          chown -R flink:flink ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+          chown -R flink:flink ${{ env.MAVEN_REPO_FOLDER }}
+
+      - name: "Run SQL object reuse verification"
+        id: sql-reuse-run
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        timeout-minutes: ${{ fromJSON(env.GHA_JOB_TIMEOUT) }}
+        run: |
+          runuser -u flink -- bash -c '${{ inputs.environment }} PROFILE="$PROFILE -Pgithub-actions" ./tools/ci/uploading_watchdog.sh \
+              ./tools/ci/run_sql_object_reuse_check.sh'
+
+      - name: "Post-process debug artifacts"
+        if: ${{ failure() && steps.sql-reuse-run.outputs.debug-files-output-dir != '' }}
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: find ${{ steps.sql-reuse-run.outputs.debug-files-output-dir }} -type f -exec rename 's/[:<>|*?]/-/' {} \;
+
+      - name: "Upload debug artifacts"
+        uses: actions/upload-artifact@v7
+        if: ${{ failure() && steps.sql-reuse-run.outputs.debug-files-output-dir != '' }}
+        with:
+          name: logs-sql-object-reuse-${{ needs.compile.outputs.stringified-workflow-name }}-${{ github.run_number }}-${{ steps.sql-reuse-run.outputs.debug-files-name }}
+          path: ${{ steps.sql-reuse-run.outputs.debug-files-output-dir }}
 
   e2e:
     name: "E2E (group ${{ matrix.group }})"

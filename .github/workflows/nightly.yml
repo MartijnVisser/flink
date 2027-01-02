@@ -72,6 +72,7 @@ jobs:
       workflow-caller-id: adaptive-scheduler
       environment: 'PROFILE="-Penable-adaptive-scheduler -Djdk17 -Pjava17-target"'
       jdk_version: 17
+      run_sql_object_reuse_check: true
     secrets:
       s3_bucket: ${{ secrets.IT_CASE_S3_BUCKET }}
       s3_access_key: ${{ secrets.IT_CASE_S3_ACCESS_KEY }}
