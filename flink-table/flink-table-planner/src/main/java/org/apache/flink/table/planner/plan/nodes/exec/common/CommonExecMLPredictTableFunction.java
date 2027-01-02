@@ -21,7 +21,6 @@ package org.apache.flink.table.planner.plan.nodes.exec.common;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
-import org.apache.flink.configuration.PipelineOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.streaming.api.functions.async.AsyncFunction;
 import org.apache.flink.streaming.api.operators.ProcessOperator;
@@ -138,7 +137,8 @@ public abstract class CommonExecMLPredictTableFunction extends ExecNodeBase<RowD
                         inputType,
                         modelOutputType,
                         (RowType) getOutputType(),
-                        (PredictFunction) predictFunction);
+                        (PredictFunction) predictFunction,
+                        ExecNodeUtil.isObjectReuseEnabled(config, planner));
     }
 
     private Transformation<RowData> createModelPredict(
@@ -149,7 +149,8 @@ public abstract class CommonExecMLPredictTableFunction extends ExecNodeBase<RowD
             RowType inputRowType,
             RowType modelOutputType,
             RowType resultRowType,
-            PredictFunction predictFunction) {
+            PredictFunction predictFunction,
+            boolean objectReuseEnabled) {
         GeneratedFunction<FlatMapFunction<RowData, RowData>> generatedFetcher =
                 MLPredictCodeGenerator.generateSyncPredictFunction(
                         config,
@@ -161,7 +162,7 @@ public abstract class CommonExecMLPredictTableFunction extends ExecNodeBase<RowD
                         mlPredictSpec.getFeatures(),
                         predictFunction,
                         modelSpec.getContextResolvedModel().getIdentifier().asSummaryString(),
-                        config.get(PipelineOptions.OBJECT_REUSE));
+                        objectReuseEnabled);
         GeneratedCollector<ListenableCollector<RowData>> generatedCollector =
                 MLPredictCodeGenerator.generateCollector(
                         new CodeGeneratorContext(config, classLoader),

@@ -116,7 +116,9 @@ public class DefaultExecutor implements Executor {
     }
 
     private void configureBatchSpecificProperties() {
-        executionEnvironment.getConfig().enableObjectReuse();
+        if (getConfiguration().getOptional(PipelineOptions.OBJECT_REUSE).isEmpty()) {
+            executionEnvironment.getConfig().enableObjectReuse();
+        }
     }
 
     private void setJobName(StreamGraph streamGraph, @Nullable String defaultJobName) {

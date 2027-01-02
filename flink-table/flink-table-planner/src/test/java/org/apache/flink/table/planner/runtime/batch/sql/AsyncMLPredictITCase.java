@@ -36,7 +36,6 @@ public class AsyncMLPredictITCase extends MLPredictITCaseBase {
     @Override
     public void before() throws Exception {
         env = StreamExecutionEnvironment.getExecutionEnvironment();
-        env.getConfig().enableObjectReuse();
         super.before();
     }
 

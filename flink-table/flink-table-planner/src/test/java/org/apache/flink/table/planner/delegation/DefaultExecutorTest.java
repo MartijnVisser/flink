@@ -28,7 +28,14 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.v2.DiscardingSink;
 import org.apache.flink.streaming.api.graph.GlobalStreamExchangeMode;
 import org.apache.flink.streaming.api.graph.StreamGraph;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.delegation.Executor;
+import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
+import org.apache.flink.table.planner.plan.nodes.exec.utils.ExecNodeUtil;
+import org.apache.flink.table.planner.runtime.utils.AdaptiveBatchTestBase;
+import org.apache.flink.table.planner.runtime.utils.BatchTestBase;
 
 import org.junit.jupiter.api.Test;
 
@@ -37,7 +44,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Test for {@link DefaultExecutor}. */
+/** Tests for {@link DefaultExecutor} and planner object-reuse configuration alignment. */
 class DefaultExecutorTest {
 
     @Test
@@ -51,17 +58,14 @@ class DefaultExecutorTest {
         final Configuration configuration = new Configuration();
         configuration.set(PipelineOptions.NAME, "Custom Name");
 
-        // default
         testJobName(
                 executor.createPipeline(dummyTransformations, new Configuration(), "Default Name"),
                 "Default Name");
 
-        // Table API specific
         testJobName(
                 executor.createPipeline(dummyTransformations, configuration, "Default Name"),
                 "Custom Name");
 
-        // DataStream API specific
         env.configure(configuration);
         testJobName(
                 executor.createPipeline(dummyTransformations, new Configuration(), "Default Name"),
@@ -92,6 +96,140 @@ class DefaultExecutorTest {
         assertThat(streamGraph.getCheckpointConfig().isCheckpointingEnabled()).isFalse();
         assertThat(streamGraph.getGlobalStreamExchangeMode())
                 .isEqualTo(GlobalStreamExchangeMode.ALL_EDGES_BLOCKING);
+    }
+
+    @Test
+    void testBatchDefaultsToObjectReuseWhenUnset() {
+        Configuration envConfig = new Configuration();
+        envConfig.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        StreamExecutionEnvironment env = new StreamExecutionEnvironment(envConfig);
+        DefaultExecutor executor = new DefaultExecutor(env);
+
+        StreamGraph streamGraph =
+                (StreamGraph)
+                        executor.createPipeline(
+                                Collections.singletonList(env.fromData(1).getTransformation()),
+                                new Configuration(),
+                                "batch-default");
+
+        assertThat(streamGraph.getExecutionConfig().isObjectReuseEnabled()).isTrue();
+    }
+
+    @Test
+    void testBatchHonorsExplicitObjectReuseFalseInTableConfig() {
+        Configuration envConfig = new Configuration();
+        envConfig.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        StreamExecutionEnvironment env = new StreamExecutionEnvironment(envConfig);
+        DefaultExecutor executor = new DefaultExecutor(env);
+
+        Configuration tableConfig = new Configuration();
+        tableConfig.set(PipelineOptions.OBJECT_REUSE, false);
+
+        StreamGraph streamGraph =
+                (StreamGraph)
+                        executor.createPipeline(
+                                Collections.singletonList(env.fromData(1).getTransformation()),
+                                tableConfig,
+                                "batch-table-false");
+
+        assertThat(streamGraph.getExecutionConfig().isObjectReuseEnabled()).isFalse();
+    }
+
+    @Test
+    void testBatchHonorsExplicitObjectReuseFalseInRootAndExecutionConfig() {
+        Configuration rootConfig = new Configuration();
+        rootConfig.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        rootConfig.set(PipelineOptions.OBJECT_REUSE, false);
+        StreamExecutionEnvironment envFromRoot = new StreamExecutionEnvironment(rootConfig);
+        DefaultExecutor executorFromRoot = new DefaultExecutor(envFromRoot);
+
+        StreamGraph graphFromRoot =
+                (StreamGraph)
+                        executorFromRoot.createPipeline(
+                                Collections.singletonList(
+                                        envFromRoot.fromData(1).getTransformation()),
+                                new Configuration(),
+                                "batch-root-false");
+        assertThat(graphFromRoot.getExecutionConfig().isObjectReuseEnabled()).isFalse();
+
+        Configuration batchOnly = new Configuration();
+        batchOnly.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        StreamExecutionEnvironment envDisabled = new StreamExecutionEnvironment(batchOnly);
+        envDisabled.getConfig().disableObjectReuse();
+        DefaultExecutor executorDisabled = new DefaultExecutor(envDisabled);
+
+        StreamGraph graphDisabled =
+                (StreamGraph)
+                        executorDisabled.createPipeline(
+                                Collections.singletonList(
+                                        envDisabled.fromData(1).getTransformation()),
+                                new Configuration(),
+                                "batch-exec-false");
+        assertThat(graphDisabled.getExecutionConfig().isObjectReuseEnabled()).isFalse();
+    }
+
+    @Test
+    void testPlannerResolvesEffectiveObjectReuseInBatchAndStreaming() {
+        TableEnvironment batchTEnv = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+        PlannerBase batchPlanner = (PlannerBase) ((TableEnvironmentImpl) batchTEnv).getPlanner();
+        ExecNodeConfig batchNodeConfig = ExecNodeConfig.ofNodeConfig(new Configuration(), false);
+
+        // Before createPipeline runs, ExecEnv has no explicit OBJECT_REUSE setting, so planner
+        // codegen must resolve the batch default to true unless explicitly disabled.
+        assertThat(
+                        batchPlanner
+                                .getExecEnv()
+                                .getConfiguration()
+                                .getOptional(PipelineOptions.OBJECT_REUSE))
+                .isEmpty();
+        assertThat(ExecNodeUtil.isObjectReuseEnabled(batchNodeConfig, batchPlanner)).isTrue();
+
+        batchTEnv.getConfig().set(PipelineOptions.OBJECT_REUSE, false);
+        assertThat(ExecNodeUtil.isObjectReuseEnabled(batchNodeConfig, batchPlanner)).isFalse();
+
+        TableEnvironment streamTEnv =
+                TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+        PlannerBase streamPlanner = (PlannerBase) ((TableEnvironmentImpl) streamTEnv).getPlanner();
+        ExecNodeConfig streamNodeConfig = ExecNodeConfig.ofNodeConfig(new Configuration(), false);
+        assertThat(ExecNodeUtil.isObjectReuseEnabled(streamNodeConfig, streamPlanner)).isFalse();
+
+        streamTEnv.getConfig().set(PipelineOptions.OBJECT_REUSE, true);
+        assertThat(ExecNodeUtil.isObjectReuseEnabled(streamNodeConfig, streamPlanner)).isTrue();
+    }
+
+    @Test
+    void testBatchTestBasesMatchUserPreTranslationEnvironment() throws Exception {
+        TableEnvironment userBatchEnv = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+        PlannerBase userPlanner = (PlannerBase) ((TableEnvironmentImpl) userBatchEnv).getPlanner();
+
+        BatchTestBase batchTestBase = new BatchTestBase();
+        batchTestBase.setupEnv();
+        assertThat(
+                        batchTestBase
+                                .planner()
+                                .getExecEnv()
+                                .getConfiguration()
+                                .getOptional(PipelineOptions.OBJECT_REUSE))
+                .isEqualTo(
+                        userPlanner
+                                .getExecEnv()
+                                .getConfiguration()
+                                .getOptional(PipelineOptions.OBJECT_REUSE));
+
+        AdaptiveBatchTestBase adaptiveBatchTestBase = new AdaptiveBatchTestBase() {};
+        adaptiveBatchTestBase.setupEnv();
+        PlannerBase adaptivePlanner =
+                (PlannerBase) ((TableEnvironmentImpl) adaptiveBatchTestBase.tEnv()).getPlanner();
+        assertThat(
+                        adaptivePlanner
+                                .getExecEnv()
+                                .getConfiguration()
+                                .getOptional(PipelineOptions.OBJECT_REUSE))
+                .isEqualTo(
+                        userPlanner
+                                .getExecEnv()
+                                .getConfiguration()
+                                .getOptional(PipelineOptions.OBJECT_REUSE));
     }
 
     private void testJobName(Pipeline pipeline, String expectedJobName) {

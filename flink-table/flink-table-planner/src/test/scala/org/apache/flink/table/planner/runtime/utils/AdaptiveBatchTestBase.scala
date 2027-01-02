@@ -42,13 +42,6 @@ class AdaptiveBatchTestBase extends AdaptiveBatchAbstractTestBase {
         EnvironmentSettings.newInstance().inBatchMode().build(),
         catalogManager = None,
         TableConfig.getDefault)
-    tEnv
-      .asInstanceOf[TableEnvironmentImpl]
-      .getPlanner
-      .asInstanceOf[PlannerBase]
-      .getExecEnv
-      .getConfig
-      .enableObjectReuse()
   }
 
   @throws(classOf[Exception])

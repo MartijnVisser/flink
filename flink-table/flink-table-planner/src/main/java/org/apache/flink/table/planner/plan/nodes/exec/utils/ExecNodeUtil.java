@@ -22,6 +22,7 @@ import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.api.java.functions.KeySelector;
+import org.apache.flink.configuration.PipelineOptions;
 import org.apache.flink.core.memory.ManagedMemoryUseCase;
 import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperator;
@@ -35,7 +36,10 @@ import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.TwoInputTransformation;
 import org.apache.flink.streaming.runtime.partitioner.StreamPartitioner;
 import org.apache.flink.table.api.TableException;
+import org.apache.flink.table.planner.delegation.BatchPlanner;
+import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecNode;
+import org.apache.flink.table.planner.plan.nodes.exec.ExecNodeConfig;
 import org.apache.flink.table.planner.plan.nodes.exec.InputProperty;
 
 import java.util.List;
@@ -45,6 +49,22 @@ import java.util.stream.IntStream;
 
 /** An Utility class that helps translating {@link ExecNode} to {@link Transformation}. */
 public class ExecNodeUtil {
+    /**
+     * Resolves whether object reuse is enabled for the translated pipeline, defaulting to {@code
+     * true} in batch mode and {@code false} in streaming mode when {@link
+     * PipelineOptions#OBJECT_REUSE} is not explicitly configured.
+     */
+    public static boolean isObjectReuseEnabled(ExecNodeConfig config, PlannerBase planner) {
+        return config.getOptional(PipelineOptions.OBJECT_REUSE)
+                .or(() -> planner.getTableConfig().getOptional(PipelineOptions.OBJECT_REUSE))
+                .or(
+                        () ->
+                                planner.getExecEnv()
+                                        .getConfiguration()
+                                        .getOptional(PipelineOptions.OBJECT_REUSE))
+                .orElse(planner instanceof BatchPlanner);
+    }
+
     /**
      * Sets {Transformation#declareManagedMemoryUseCaseAtOperatorScope(ManagedMemoryUseCase, int)}
      * using the given bytes for {@link ManagedMemoryUseCase#OPERATOR}.

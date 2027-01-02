@@ -97,9 +97,6 @@ class LookupJoinITCase extends BatchTestBase {
     createLookupTable("userTable", userData)
     createLookupTable("userTableWithNull", userDataWithNull)
     createLookupTableWithComputedColumn("userTableWithComputedColumn", userData)
-
-    // TODO: enable object reuse until [FLINK-12351] is fixed.
-    env.getConfig.disableObjectReuse()
   }
 
   @AfterEach

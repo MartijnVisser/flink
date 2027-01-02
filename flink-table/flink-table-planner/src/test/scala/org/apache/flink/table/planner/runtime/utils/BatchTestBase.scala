@@ -78,7 +78,6 @@ class BatchTestBase extends BatchAbstractTestBase {
     tEnv.getConfig.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED, Boolean.box(false))
     planner = tEnv.asInstanceOf[TableEnvironmentImpl].getPlanner.asInstanceOf[PlannerBase]
     env = planner.getExecEnv
-    env.getConfig.enableObjectReuse()
     tableConfig = tEnv.getConfig
     BatchTestBase.configForMiniCluster(tableConfig)
   }

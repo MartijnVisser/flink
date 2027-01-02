@@ -21,7 +21,6 @@ package org.apache.flink.table.planner.plan.nodes.exec.common;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
-import org.apache.flink.configuration.PipelineOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.streaming.api.functions.async.AsyncFunction;
@@ -157,7 +156,8 @@ public abstract class CommonExecVectorSearchTableFunction extends ExecNodeBase<R
                                 dataTypeFactory,
                                 inputType,
                                 vectorSearchSpec.getOutputType(),
-                                outputType);
+                                outputType,
+                                ExecNodeUtil.isObjectReuseEnabled(config, planner));
         return ExecNodeUtil.createOneInputTransformation(
                 inputTransformation,
                 createTransformationMeta(VECTOR_SEARCH_TRANSFORMATION, config),
@@ -197,7 +197,8 @@ public abstract class CommonExecVectorSearchTableFunction extends ExecNodeBase<R
             DataTypeFactory dataTypeFactory,
             RowType inputType,
             RowType searchOutputType,
-            RowType outputType) {
+            RowType outputType,
+            boolean objectReuseEnabled) {
         return SimpleOperatorFactory.of(
                 new ProcessOperator<>(
                         createSyncVectorSearchFunction(
@@ -208,7 +209,8 @@ public abstract class CommonExecVectorSearchTableFunction extends ExecNodeBase<R
                                 dataTypeFactory,
                                 inputType,
                                 searchOutputType,
-                                outputType)));
+                                outputType,
+                                objectReuseEnabled)));
     }
 
     private ProcessFunction<RowData, RowData> createSyncVectorSearchFunction(
@@ -219,7 +221,8 @@ public abstract class CommonExecVectorSearchTableFunction extends ExecNodeBase<R
             DataTypeFactory dataTypeFactory,
             RowType inputType,
             RowType searchOutputType,
-            RowType outputType) {
+            RowType outputType,
+            boolean objectReuseEnabled) {
         ArrayList<FunctionCallUtil.FunctionParam> parameters =
                 new ArrayList<>(1 + vectorSearchSpec.getSearchColumns().size());
         parameters.add(vectorSearchSpec.getTopK());
@@ -238,7 +241,7 @@ public abstract class CommonExecVectorSearchTableFunction extends ExecNodeBase<R
                                 .contextResolvedTable()
                                 .getIdentifier()
                                 .asSummaryString(),
-                        config.get(PipelineOptions.OBJECT_REUSE));
+                        objectReuseEnabled);
         GeneratedCollector<ListenableCollector<RowData>> generatedCollector =
                 VectorSearchCodeGenerator.generateCollector(
                         new CodeGeneratorContext(config, jobClassLoader),

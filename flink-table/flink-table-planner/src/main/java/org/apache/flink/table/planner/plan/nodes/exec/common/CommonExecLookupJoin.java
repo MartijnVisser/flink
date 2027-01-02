@@ -315,7 +315,7 @@ public abstract class CommonExecLookupJoin extends ExecNodeBase<RowData> {
                     tableSourceRowType,
                     resultRowType,
                     isLeftOuterJoin,
-                    planner.getExecEnv().getConfig().isObjectReuseEnabled(),
+                    ExecNodeUtil.isObjectReuseEnabled(config, planner),
                     lookupKeyContainsPrimaryKey);
         } else {
             StreamOperatorFactory<RowData> operatorFactory;
@@ -362,7 +362,7 @@ public abstract class CommonExecLookupJoin extends ExecNodeBase<RowData> {
                                 tableSourceRowType,
                                 resultRowType,
                                 isLeftOuterJoin,
-                                planner.getExecEnv().getConfig().isObjectReuseEnabled());
+                                ExecNodeUtil.isObjectReuseEnabled(config, planner));
             }
 
             return ExecNodeUtil.createOneInputTransformation(
