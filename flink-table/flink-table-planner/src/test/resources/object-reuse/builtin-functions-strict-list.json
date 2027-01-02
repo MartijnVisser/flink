@@ -1,0 +1,46 @@
+{
+  "plannerOnlyExcluded": [
+    {
+      "name": "SOURCE_WATERMARK",
+      "reason": "DDL watermark pushdown marker that throws TableException at runtime by design"
+    }
+  ],
+  "knownUnsafe": [
+    {
+      "name": "PARSE_JSON",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "reason": "JsonCodeGenUtils caches variantParseInput by StringData reference across records without resetting after processElement"
+    },
+    {
+      "name": "TRY_PARSE_JSON",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "reason": "JsonCodeGenUtils caches variantParseInput by StringData reference across records without resetting after processElement"
+    },
+    {
+      "name": "PARSE_XML",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "reason": "XmlCodeGenUtils caches xmlInput by StringData reference across records without resetting after processElement"
+    },
+    {
+      "name": "TRY_PARSE_XML",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "reason": "XmlCodeGenUtils caches xmlInput by StringData reference across records without resetting after processElement"
+    },
+    {
+      "name": "OBJECT_UPDATE",
+      "classification": "WRONG_TODAY_WITH_DEFAULT_SETTINGS",
+      "jira": "FLINK-32444",
+      "reason": "ObjectUpdateFunction mutates input GenericRowData in place and throws ClassCastException on NestedRowData"
+    },
+    {
+      "name": "INTERNAL_REPLICATE_ROWS",
+      "classification": "ONLY_SEEN_BY_CHECKER",
+      "jira": "FLINK-32444",
+      "reason": "ReplicateRowsFunction emits the same mutable GenericRowData instance across multiple collect calls"
+    }
+  ]
+}

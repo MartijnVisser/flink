@@ -1665,6 +1665,7 @@ under the License.
 						<inputExclude>flink-table/flink-table-planner/src/test/resources/json/*.json</inputExclude>
 						<inputExclude>flink-table/flink-table-planner/src/test/resources/jsonplan/*.json</inputExclude>
 						<inputExclude>flink-table/flink-table-planner/src/test/resources/lineage-graph/*.json</inputExclude>
+						<inputExclude>flink-table/flink-table-planner/src/test/resources/object-reuse/*.json</inputExclude>
 						<inputExclude>flink-table/flink-table-planner/src/test/resources/restore-tests/**</inputExclude>
 						<inputExclude>flink-yarn/src/test/resources/krb5.keytab</inputExclude>
 						<inputExclude>flink-end-to-end-tests/test-scripts/test-data/**</inputExclude>

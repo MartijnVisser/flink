@@ -395,6 +395,37 @@ abstract class BuiltInFunctionTestBase {
             return testItems.stream().map(testItem -> getTestCase(configuration, testItem));
         }
 
+        @Nullable
+        BuiltInFunctionDefinition getDefinition() {
+            return definition;
+        }
+
+        List<Class<? extends UserDefinedFunction>> getFunctions() {
+            return functions;
+        }
+
+        @Nullable
+        Object[] getFieldData() {
+            return fieldData;
+        }
+
+        @Nullable
+        AbstractDataType<?>[] getFieldDataTypes() {
+            return fieldDataTypes;
+        }
+
+        List<ResultQuerySpec> extractResultQueries() {
+            final List<ResultQuerySpec> out = new ArrayList<>();
+            for (TestItem item : testItems) {
+                if (item instanceof ResultTestItem
+                        && !(item instanceof TableApiSqlResultTestItem)) {
+                    ResultTestItem<?> r = (ResultTestItem<?>) item;
+                    out.add(new ResultQuerySpec(r.toString(), r::query));
+                }
+            }
+            return out;
+        }
+
         private TestCase getTestCase(Configuration configuration, TestItem testItem) {
             return new TestCase(
                     testItem.toString(),
@@ -771,6 +802,30 @@ abstract class BuiltInFunctionTestBase {
             AbstractDataType<?> sqlQueryDataType) {
         return new ResultSpec(
                 tableApiExpression, sqlExpression, result, tableApiDataType, sqlQueryDataType);
+    }
+
+    /** Package-private view of a non-error result query for reuse harness execution. */
+    static final class ResultQuerySpec {
+        @FunctionalInterface
+        interface QueryBuilder {
+            Table build(TableEnvironment env, @Nullable Table inputTable);
+        }
+
+        private final String description;
+        private final QueryBuilder queryBuilder;
+
+        ResultQuerySpec(String description, QueryBuilder queryBuilder) {
+            this.description = description;
+            this.queryBuilder = queryBuilder;
+        }
+
+        String getDescription() {
+            return description;
+        }
+
+        Table buildQuery(TableEnvironment env, @Nullable Table inputTable) {
+            return queryBuilder.build(env, inputTable);
+        }
     }
 
     /** Identity function that forces the planner to skip constant folding. */
